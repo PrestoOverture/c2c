@@ -15,6 +15,7 @@ import {
 import { startJob, getJob, listJobs, getQueuePosition, mergeJob, type Job, type JobConfig } from "./jobs.ts";
 import { readCodexConfig } from "./config.ts";
 import { scopeOverlap } from "./scope-overlap.ts";
+import { createAcceptanceStore } from "./acceptance.ts";
 
 /**
  * Reads an integer configuration value from environment variables, falling back to a default value if missing or invalid.
@@ -499,6 +500,51 @@ server.registerTool(
     annotations: { readOnlyHint: true },
   },
   async (input) => textResult(await readCodexConfig(config(input.cwd))),
+);
+
+const acceptance = (() => {
+  try { return createAcceptanceStore(); } catch { return undefined; }
+})();
+
+server.registerTool(
+  "codex_acceptance_freeze",
+  {
+    title: "Freeze an acceptance package",
+    description: "Validate a staged package, copy it into a Docker volume, and start two background checks against the base commit. Poll codex_acceptance_status for the verdict.",
+    inputSchema: {
+      cwd: z.string().min(1).describe("Working directory in the repository under test."),
+      source_dir: z.string().min(1).describe("Absolute staging directory outside the repository. It must contain a regular run.sh and have no symlinks."),
+      image: z.string().min(1).describe("Docker image for staging and running the package."),
+      setup_commands: z.array(z.string()).optional().describe("Shell commands run in each container before its tests."),
+      network: z.enum(["bridge", "none"]).optional().describe("Docker network for each run. Defaults to bridge."),
+      base_commit: z.string().min(1).optional().describe("Git commit to check. Defaults to HEAD."),
+    },
+  },
+  async (input) => {
+    if (!acceptance) return textResult({ error: "acceptance metadata unavailable" }, true);
+    try {
+      return textResult(await acceptance.freeze(input));
+    } catch (error) {
+      return textResult({ error: error instanceof Error ? error.message : "acceptance freeze failed" }, true);
+    }
+  },
+);
+
+server.registerTool(
+  "codex_acceptance_status",
+  {
+    title: "Check an acceptance package",
+    description: "Read package metadata, its current step, and the base-check report for checking, frozen, rejected, or infra_error.",
+    inputSchema: {
+      package_id: z.string().min(1).describe("Package id returned by codex_acceptance_freeze."),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ package_id }) => {
+    if (!acceptance) return textResult({ error: "acceptance metadata unavailable" }, true);
+    const record = acceptance.status(package_id);
+    return record ? textResult(record) : textResult({ error: "unknown package_id" }, true);
+  },
 );
 
 server.registerTool(

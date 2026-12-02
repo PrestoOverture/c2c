@@ -53,7 +53,7 @@ interface EvidenceOptions {
 
 // Git arguments are always passed directly, never through a shell. Disabling
 // optional locks also prevents read-only snapshot commands refreshing the source index.
-async function git(cwd: string, args: string[], input?: Buffer): Promise<string> {
+export async function git(cwd: string, args: string[], input?: Buffer): Promise<string> {
   return (await gitRaw(cwd, args, input)).toString("utf8");
 }
 
@@ -152,10 +152,18 @@ async function collectChanges(repo: string, cwd: string, base: string, opts: Evi
   };
 }
 
+export async function checkoutSnapshot(repo: string, worktree: string, base: string) {
+  await git(repo, ["worktree", "add", "--detach", worktree, base]);
+}
+
+export async function removeSnapshot(repo: string, worktree: string) {
+  await git(repo, ["worktree", "remove", "--force", "--force", worktree]);
+}
+
 // Both snapshots use the same byte-preserving patch/copy path. Filtering the
 // patch at the source retains only declared test changes in the second snapshot.
 async function populateSnapshot(repo: string, sourceCwd: string, worktree: string, base: string, paths?: string[]) {
-  await git(repo, ["worktree", "add", "--detach", worktree, base]);
+  await checkoutSnapshot(repo, worktree, base);
   const specs = paths ? pathspecs(paths) : [];
   const patch = await gitRaw(paths ? sourceCwd : repo, ["diff", "--no-relative", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", base, "--", ...specs]);
   if (patch.length) await git(worktree, ["apply", "--binary", "-"], patch);
@@ -256,7 +264,7 @@ export async function collectEvidence(input: EvidenceOptions): Promise<Evidence 
     fail(error);
   } finally {
     for (const worktree of worktrees.reverse()) {
-      try { await git(repo!, ["worktree", "remove", "--force", "--force", worktree]); } catch (error) {
+      try { await removeSnapshot(repo!, worktree); } catch (error) {
         if (worktree === join(temp!, "reverted")) evidence.falsification.skipped_reason = `falsification cleanup failed: ${String(error)}`;
         else fail(error);
       }
