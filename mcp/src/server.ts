@@ -129,12 +129,13 @@ function textResult(obj: unknown, isError = false) {
  * Unlike the `c2c-workflow` Prompt (user-invoked slash command), these are always
  * in context — so they must stay short and must only activate on Codex delegation.
  */
-const SERVER_INSTRUCTIONS = `When asked to delegate to Codex or use c2c, act as architect and reviewer.
-1. Draft and review the Goal Contract with the user for approval. For acceptance, cover option combinations and edge paths with tests that fail partial fixes. Stage run.sh (writes results.jsonl) outside the repo. Call codex_acceptance_freeze, wait for frozen, then delete staging.
-2. Run codex_estimate and codex_implement with verify_commands, setup_commands, test_paths, scope and acceptance_package as applicable. Poll codex_status and report progress.
-3. Read codex_result evidence first, including evidence.acceptance, package_exposed and falsification. Report job errors and wait. For code failures, use codex_rework with a Delta that describes failing contract behavior and never quotes the package. For a wrong package, use codex_acceptance_revise.
-4. Integrate isolated work via codex_merge. Use sync_target:true for conflicts or verification failures on merge.
-Full workflow and formats are in c2c-workflow.`;
+const SERVER_INSTRUCTIONS = `When the user asks to delegate to Codex (or use c2c), act as architect and reviewer, not implementer:
+1. Draft a Goal Contract; get user approval before codex_implement. Optional hidden acceptance package: stage run.sh outside the repo, codex_acceptance_freeze, wait for frozen.
+2. codex_estimate, then codex_implement with verify_commands, setup_commands, test_paths, scope, acceptance_package; poll codex_status.
+3. Read codex_result evidence first (evidence.acceptance, package_exposed, unfalsified, tests_modified, out_of_scope, new_unclassified); review judges intent, never trusts the handoff alone. On failure, codex_rework with a Delta that never quotes the package; fix a wrong package with codex_acceptance_revise.
+If a Codex job itself fails, report it and wait; don't implement the task yourself unless the user explicitly asks.
+codex_merge integrates isolated work; on conflict or failed checks, codex_rework sync_target:true.
+Full formats: the c2c-workflow prompt.`;
 
 const server = new McpServer(
   { name: "c2c-codex", version: "0.4.0" },
