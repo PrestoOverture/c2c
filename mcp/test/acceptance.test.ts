@@ -371,3 +371,12 @@ test("test details remain in status memory and stay out of every metadata file",
   const reopened = createAcceptanceStore(f.metadata, f.engine).status(package_id);
   expect(reopened?.base_check.runs[0].tests).toEqual([{ test: "feature", kind: "new", outcome: "fail" }]);
 });
+
+import { containsToken } from "../src/acceptance.ts";
+test("private identifier check matches whole tokens only", () => {
+  expect(containsToken("store the address", "add")).toBe(false);
+  expect(containsToken("call add twice", "add")).toBe(true);
+  expect(containsToken("see `import_two_files`.", "import_two_files")).toBe(true);
+  expect(containsToken("import_two_files_more", "import_two_files")).toBe(false);
+  expect(containsToken(undefined, "add")).toBe(false);
+});

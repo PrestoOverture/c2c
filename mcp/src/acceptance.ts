@@ -63,6 +63,18 @@ export interface AcceptanceEvidence extends AcceptancePackage {
 export type AcceptanceGate = (target?: GateTarget) => Promise<AcceptanceEvidence>;
 export type AcceptanceStore = ReturnType<typeof createAcceptanceStore>;
 
+// Whole-token match: a short test name such as "add" must not match "address".
+const tokenChar = /[A-Za-z0-9_-]/;
+export function containsToken(text: string | undefined, token: string) {
+  if (!text || !token) return false;
+  for (let at = text.indexOf(token); at >= 0; at = text.indexOf(token, at + 1)) {
+    const before = text[at - 1];
+    const after = text[at + token.length];
+    if ((before === undefined || !tokenChar.test(before)) && (after === undefined || !tokenChar.test(after))) return true;
+  }
+  return false;
+}
+
 export function acceptanceUnavailable(pkg: AcceptancePackage, infra_error: string): AcceptanceEvidence {
   return {
     ...pkg, passed: false, digest_ok: false, base: null,
@@ -397,7 +409,7 @@ export function createAcceptanceStore(
       if (!record) throw new Error("unknown acceptance_package");
       if (record.state !== "frozen") throw new Error("acceptance_package must be frozen");
       const identifiers = [record.package_id, record.volume, ...record.base_check.runs[0].tests!.map(({ test }) => test)];
-      if (workerText.some((text) => identifiers.some((identifier) => identifier && text?.includes(identifier)))) {
+      if (workerText.some((text) => identifiers.some((identifier) => identifier && containsToken(text, identifier)))) {
         throw new Error("Codex contract contains a private acceptance identifier");
       }
       return { package_id: record.package_id, version: record.version };
