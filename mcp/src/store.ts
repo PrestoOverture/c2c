@@ -1,4 +1,5 @@
 import { accessSync, constants, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Job } from "./jobs.ts";
@@ -16,6 +17,8 @@ export interface JobStore {
   listJobs(): Job[];
   /** Saves or updates a job record in the persistent store */
   save(job: Job): void;
+  readAcceptancePatch(id: string): Promise<Buffer>;
+  writeAcceptancePatch(id: string, patch: Buffer): void;
 }
 
 /**
@@ -72,7 +75,7 @@ export function createJobStore(dir = defaultStateDir()): JobStore {
         // Ignore malformed or concurrently replaced state files.
       }
     }
-    for (const job of interrupted) atomicWrite(dir, job);
+    for (const job of interrupted) atomicWrite(dir, `${job.id}.json`, JSON.stringify(job));
     prune(dir, records, maxJobs);
   } catch (error) {
     enabled = false;
@@ -94,6 +97,8 @@ export function createJobStore(dir = defaultStateDir()): JobStore {
      * @returns Array of cached Job objects
      */
     listJobs: () => [...records.values()],
+    readAcceptancePatch: (id) => readFile(join(dir, `${id}.acceptance-patch`)),
+    writeAcceptancePatch: (id, patch) => atomicWrite(dir, `${id}.acceptance-patch`, patch),
 
     /**
      * Persists job state and transcript history to memory cache and atomic disk storage.
@@ -105,7 +110,7 @@ export function createJobStore(dir = defaultStateDir()): JobStore {
       records.set(job.id, record);
       if (!enabled) return;
       try {
-        atomicWrite(dir, record);
+        atomicWrite(dir, `${job.id}.json`, JSON.stringify(record));
         prune(dir, records, maxJobs);
       } catch (error) {
         enabled = false;
@@ -116,15 +121,12 @@ export function createJobStore(dir = defaultStateDir()): JobStore {
 }
 
 /**
- * Writes job state to a temporary file before atomically renaming it, preventing corrupt or partial writes on disk.
- *
- * @param dir - Target directory path for file storage
- * @param job - Job object to serialize and save
+ * Writes state to a temporary file before atomically renaming it to the target path.
  */
-function atomicWrite(dir: string, job: Job) {
-  const target = join(dir, `${job.id}.json`);
-  const temp = join(dir, `.${job.id}.${process.pid}.${Date.now()}.tmp`);
-  writeFileSync(temp, JSON.stringify(job), { encoding: "utf8", mode: 0o600 });
+function atomicWrite(dir: string, name: string, contents: string | Buffer) {
+  const target = join(dir, name);
+  const temp = join(dir, `.${name}.${process.pid}.${Date.now()}.tmp`);
+  writeFileSync(temp, contents, { mode: 0o600 });
   renameSync(temp, target);
 }
 
@@ -140,10 +142,12 @@ function prune(dir: string, records: Map<string, Job>, maxJobs: number) {
   );
   for (const job of entries.slice(maxJobs)) {
     records.delete(job.id);
-    try {
-      unlinkSync(join(dir, `${job.id}.json`));
-    } catch (error: any) {
-      if (error?.code !== "ENOENT") throw error;
+    for (const suffix of [".json", ".acceptance-patch"]) {
+      try {
+        unlinkSync(join(dir, job.id + suffix));
+      } catch (error: any) {
+        if (error?.code !== "ENOENT") throw error;
+      }
     }
   }
 }

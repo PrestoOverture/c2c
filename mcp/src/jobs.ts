@@ -2,17 +2,19 @@
 // resumes) a persisted thread, sets the thread goal, sends the contract as a
 // turn, and lets Codex's server-side goal-continuation loop run until the goal
 // is terminal (complete / budget_limited) or the thread goes quiet.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
+import { join, relative } from "node:path";
 import { CodexAppServer, type Json } from "./codex-client.ts";
 import { parseHandoff, type Handoff } from "./contracts.ts";
 import { writeLog } from "./log.ts";
 import { createJobStore, defaultStateDir } from "./store.ts";
-import { collectEvidence, git, patchAcceptanceTarget, type Evidence } from "./evidence.ts";
+import { checkoutSnapshot, collectEvidence, git, patchAcceptanceTarget, type Evidence } from "./evidence.ts";
 import { appendMergeOutcome, appendOutcome, appendRevisionOutcome } from "./outcomes.ts";
 import { commitIsolatedWork, isolatedMergeHead, prepareIsolation, syncIsolationTarget, unresolvedSyncFiles, validateIsolation, type Isolation, type TargetSync } from "./isolation.ts";
 import { mergeIsolatedWork, type MergeResult } from "./merge.ts";
-import { acceptanceUnavailable, type AcceptanceGate, type AcceptancePackage, type AcceptanceStore } from "./acceptance.ts";
+import { acceptanceUnavailable, type AcceptanceGate, type AcceptancePackage, type AcceptanceProbe, type AcceptanceStore } from "./acceptance.ts";
+import { captureProbePatch, committedProbePatch, prepareProbe, type ProbeOptions } from "./acceptance-probe.ts";
 
 /**
  * Configuration options governing Codex execution, timeouts, retries, and concurrency.
@@ -116,6 +118,8 @@ export interface Job {
   scope?: string[];
   acceptancePackage?: AcceptancePackage;
   acceptanceSnapshot?: { repo: string; commit: string };
+  acceptancePatch?: { repo: string; tests: string[]; digest: string };
+  acceptanceProbe?: AcceptanceProbe;
   packageExposureItems?: { item_id?: string; type: string; text: string }[];
   evidence?: Evidence | null;
   /** Resolved execution directory, absent from records saved by older servers. */
@@ -628,22 +632,81 @@ function acceptanceGate(job: Job, store: AcceptanceStore | undefined, phase: "pa
     : acceptanceUnavailable(pkg, "acceptance metadata unavailable");
 }
 
-async function revisionTarget(job: Job, base: string, packageRepo: string) {
+interface CapturedAcceptancePatch {
+  repo: string;
+  patch: Buffer;
+  tests: string[];
+}
+
+async function captureAcceptancePatch(job: Job, snapshot: string, cwd: string, base: string): Promise<CapturedAcceptancePatch | undefined> {
+  try {
+    const repo = (await git(snapshot, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).replace(/\n$/, "");
+    return { repo, ...await captureProbePatch(snapshot, cwd, base, job.test_paths) };
+  } catch (error) {
+    writeLog("error", "acceptance_patch_capture_failed", { job_id: job.id, error: String(error) });
+  }
+}
+
+function saveAcceptancePatch(job: Job, captured?: CapturedAcceptancePatch) {
+  delete job.acceptancePatch;
+  if (!captured) return;
+  const { repo, patch, tests } = captured;
+  try {
+    store.writeAcceptancePatch(job.id, patch);
+    job.acceptancePatch = { repo, tests, digest: createHash("sha256").update(patch).digest("hex") };
+  } catch (error) {
+    writeLog("error", "acceptance_patch_save_failed", { job_id: job.id, error: String(error) });
+  }
+}
+
+async function revisionTarget(job: Job, base: string, packageRepo: string, capture: (snapshot: string, cwd: string) => Promise<void>) {
   const cwd = job.isolation?.worktree_path ?? job.cwd;
+  const jobSubdir = job.isolation?.worktree_path && relative(job.isolation.worktree_path, job.cwd ?? job.isolation.worktree_path);
   if (cwd) {
     const source = await realpath(cwd).catch(() => undefined);
     if (source) {
       const repo = (await git(source, ["rev-parse", "--show-toplevel"])).replace(/\n$/, "");
-      return patchAcceptanceTarget(repo, base);
+      return patchAcceptanceTarget(repo, base, (snapshot) => capture(snapshot, job.cwd ?? source));
     }
   }
-  if (job.acceptanceSnapshot) return { ...job.acceptanceSnapshot, base_commit: base };
   // Older records may only have the merge commit, whose second parent is the job tip.
-  const merge = job.isolation?.worktree_path && latestLineageJob(job).merge;
+  let committed = job.acceptanceSnapshot;
+  const merge = !committed && job.isolation?.worktree_path && latestLineageJob(job).merge;
   if (merge && merge.status === "merged" && merge.commit) {
     const commit = (await git(packageRepo, ["rev-parse", `${merge.commit}^2`])).trim();
-    return { repo: packageRepo, base_commit: base, commit };
+    committed = { repo: packageRepo, commit };
   }
+  if (!committed) return;
+  const { repo, commit } = committed;
+  return { repo, commit, base_commit: base, populate: async (snapshot: string) => {
+    await checkoutSnapshot(repo, snapshot, commit);
+    await capture(snapshot, join(snapshot, jobSubdir ?? ""));
+  } };
+}
+
+export function probeJob(job: Job, acceptance: AcceptanceStore, options: ProbeOptions) {
+  const evidence = job.evidence?.acceptance;
+  if (job.state !== "done" || !evidence?.passed) throw new Error("acceptance probe requires a done job with passing acceptance evidence");
+  return acceptance.startProbe(job.id, evidence, options.max_runs ?? 10, async () => {
+    const base = job.evidence?.base_commit;
+    if (!base) throw new Error("job acceptance snapshot unavailable");
+    const archived = job.acceptancePatch;
+    if (archived) {
+      const raw = await store.readAcceptancePatch(job.id);
+      if (createHash("sha256").update(raw).digest("hex") !== archived.digest) throw new Error("job acceptance snapshot mismatch");
+      return { ...prepareProbe(raw, archived.tests, options), repo: archived.repo, base };
+    }
+    const snapshot = job.acceptanceSnapshot;
+    if (evidence.version !== 1 || !snapshot || (!job.evidence?.changes && job.test_paths?.some((path) => path.trim()))) {
+      throw new Error("job acceptance snapshot unavailable");
+    }
+    const tests = job.evidence?.changes?.files.filter((file) => file.class === "test").map(({ path }) => path) ?? [];
+    const raw = await committedProbePatch(snapshot.repo, base, snapshot.commit);
+    return { ...prepareProbe(raw, tests, options), repo: snapshot.repo, base };
+  }, (result) => {
+    job.acceptanceProbe = result;
+    store.save(job);
+  });
 }
 
 async function refreshAcceptance(job: Job, acceptance: AcceptanceStore) {
@@ -652,7 +715,10 @@ async function refreshAcceptance(job: Job, acceptance: AcceptanceStore) {
   if (!previous || !record || record.version <= previous.version) return;
   const pkg = { package_id: record.package_id, version: record.version };
   const base = job.evidence?.base_commit ?? job.isolation?.base_commit ?? record.base_commit;
-  const target = await revisionTarget(job, base, record.repo).catch(() => undefined);
+  let captured: CapturedAcceptancePatch | undefined;
+  const target = await revisionTarget(job, base, record.repo, async (snapshot, cwd) => {
+    captured = await captureAcceptancePatch(job, snapshot, cwd, base);
+  }).catch(() => undefined);
   const result = await acceptance.runJob(job.id, pkg, "patch", target);
   if (acceptance.frozenRecord(pkg.package_id)?.version !== pkg.version) return refreshAcceptance(job, acceptance);
 
@@ -667,6 +733,7 @@ async function refreshAcceptance(job: Job, acceptance: AcceptanceStore) {
     : evidence.falsification;
   job.evidence = { ...evidence, acceptance: result, passed, falsification };
   job.acceptancePackage = pkg;
+  saveAcceptancePatch(job, captured);
   store.save(job);
   appendRevisionOutcome(pkg, record.reason!, job);
 }
@@ -735,6 +802,9 @@ async function runJob(job: Job, opts: StartJobOptions) {
         timeoutMs: opts.config.verifyTimeoutMs,
         onProgress: report,
         acceptance: acceptanceGate(job, opts.acceptanceStore, "patch"),
+        onAcceptanceSnapshot: async (snapshot, cwd, base) => {
+          saveAcceptancePatch(job, await captureAcceptancePatch(job, snapshot, cwd, base));
+        },
       });
       if (job.sync?.unresolved.length) {
         job.evidence ??= {

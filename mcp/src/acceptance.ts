@@ -4,6 +4,7 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { git } from "./evidence.ts";
+import { populateProbeSnapshot, type prepareProbe, type ProbeHunk } from "./acceptance-probe.ts";
 import { DockerCommandError, DockerEngine, ownerExited, runAcceptance, type AcceptanceNetwork, type ContainerEngine, type RunTiming } from "./runner.ts";
 
 interface FreezeInput {
@@ -68,6 +69,14 @@ export interface AcceptanceEvidence extends AcceptancePackage {
 
 export type AcceptanceGate = (target?: GateTarget) => Promise<AcceptanceEvidence>;
 export type AcceptanceStore = ReturnType<typeof createAcceptanceStore>;
+
+export interface AcceptanceProbe extends AcceptancePackage {
+  state: "running" | "done";
+  max_runs: number;
+  hunks: ProbeHunk[];
+  comment_only: ProbeHunk[];
+  error?: string;
+}
 
 // Whole-token match: a short test name such as "add" must not match "address".
 const tokenChar = /[A-Za-z0-9_-]/;
@@ -250,6 +259,12 @@ export function createAcceptanceStore(
     done: Promise<AcceptanceEvidence>;
     status: { step: string; stalled: boolean };
   }>();
+  const probes = new Map<string, {
+    controller: AbortController;
+    done: Promise<string | undefined>;
+    status: { step: string; stalled: boolean };
+    result?: AcceptanceProbe;
+  }>();
   const recordPath = (id: string, suffix = "") => join(dir, `${id}${suffix}.json`);
   const uuid = String.raw`[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}`;
   const packageId = new RegExp(`^${uuid}$`);
@@ -326,7 +341,7 @@ export function createAcceptanceStore(
     target = { repo: record.repo, base_commit: record.base_commit },
   ) {
     let digest_ok = false;
-    const { results, test_output_tail, infra_error, output_tail, ...timing } = await runAcceptance(
+    const { results, test_output_tail, infra_error, cleanup_failed, output_tail, ...timing } = await runAcceptance(
       engine, { ...record, ...target, source_repo: record.repo },
       (output) => (digest_ok = containerDigest(output) === record.digest), options,
     );
@@ -335,7 +350,7 @@ export function createAcceptanceStore(
       try { report.tests = parseResults(results); } catch { report.infra_error ??= "invalid results"; }
     }
     if (!report.tests) report.output_tail ??= test_output_tail;
-    return { report, timing, digest_ok };
+    return { report, timing, digest_ok, cleanup_failed };
   }
 
   async function checkBase(record: AcceptanceRecord, signal: AbortSignal) {
@@ -499,6 +514,11 @@ export function createAcceptanceStore(
       return { package_id: frozen.package_id, version: frozen.version };
     },
     runJob(jobId: string, pkg: AcceptancePackage, phase: "patch" | "merge", target?: GateTarget): Promise<AcceptanceEvidence> {
+      const probe = probes.get(jobId);
+      if (probe) {
+        // Revision and merge still run their normal gates after probe cleanup.
+        return probe.done.then(() => this.runJob(jobId, pkg, phase, target));
+      }
       const record = frozenRecord(pkg.package_id);
       if (record?.state !== "frozen" || record.version !== pkg.version) {
         return Promise.resolve(acceptanceUnavailable(pkg, "frozen package version unavailable"));
@@ -549,8 +569,69 @@ export function createAcceptanceStore(
       jobRuns.set(jobId, { controller, done, status: progress });
       return done;
     },
-    jobStatus: (id: string) => jobRuns.get(id)?.status,
+    async startProbe(
+      jobId: string, evidence: AcceptanceEvidence, max_runs: number,
+      prepare: () => Promise<ReturnType<typeof prepareProbe> & { repo: string; base: string }>,
+      save: (result: AcceptanceProbe) => void,
+    ) {
+      if (probes.has(jobId) || jobRuns.has(jobId)) throw new Error("acceptance run already in progress for job_id");
+      const { package_id, version } = evidence;
+      const record = frozenRecord(package_id);
+      if (!record || record.version !== version) throw new Error("frozen package version unavailable");
+      const controller = new AbortController();
+      const status = { step: "probe:prepare", stalled: false };
+      const prepared = Promise.resolve().then(prepare);
+      const ready = prepared.then(({ blocks, comment_only }): AcceptanceProbe => ({
+        package_id, version, state: "running", max_runs, hunks: blocks.map(({ hunk }) => hunk), comment_only,
+      }));
+      const done = ready.then(async (result) => {
+        probes.get(jobId)!.result = result;
+        const { blocks, patch, repo, base } = await prepared;
+        const expected = evidence.patch.tests.map(({ test }) => test);
+        for (const { hunk, reverse } of blocks.slice(0, max_runs)) {
+          if (controller.signal.aborted) break;
+          const { report, cleanup_failed } = await runPackage(record, {
+            signal: controller.signal,
+            onStep: (step) => { status.step = `probe:${hunk.index}:${step}`; },
+            onStall: (stalled) => { status.stalled = stalled; },
+            populate: populateProbeSnapshot(repo, base, patch, reverse),
+          }, { repo, base_commit: base });
+          const tests = report.tests ?? [];
+          const seen = new Set(tests.map(({ test }) => test));
+          if (report.infra_error) {
+            hunk.status = "infra_error";
+            hunk.infra_error = report.infra_error;
+          } else if (tests.some(({ outcome }) => outcome !== "pass")) {
+            hunk.status = "proven";
+          } else if (expected.every((test) => seen.has(test))) {
+            hunk.status = "unproven";
+          } else {
+            hunk.status = "infra_error";
+            hunk.infra_error = "missing tests";
+          }
+          if (cleanup_failed) {
+            result.error = "cleanup failed";
+            break;
+          }
+        }
+        if (controller.signal.aborted) result.error ??= "cancelled";
+        result.state = "done";
+        save(result);
+        return result.error;
+      }, () => controller.signal.aborted ? "cancelled" : undefined).finally(() => { probes.delete(jobId); });
+      probes.set(jobId, { controller, done, status });
+      return ready;
+    },
+    probeResult: (id: string) => probes.get(id)?.result,
+    jobStatus: (id: string) => (jobRuns.get(id) ?? probes.get(id))?.status,
     async cancelJob(id: string) {
+      const probe = probes.get(id);
+      if (probe) {
+        probe.controller.abort();
+        const error = await probe.done;
+        if (error !== "cancelled") throw new Error(error ?? "acceptance cancellation failed");
+        return { job_id: id, state: "infra_error", error };
+      }
       const run = jobRuns.get(id);
       if (!run) throw new Error("no active acceptance run for job_id on this server");
       run.controller.abort();

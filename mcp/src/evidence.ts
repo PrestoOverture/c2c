@@ -52,6 +52,7 @@ interface EvidenceOptions {
   timeoutMs?: number;
   onProgress?: (message: string) => void;
   acceptance?: AcceptanceGate;
+  onAcceptanceSnapshot?: (snapshot: string, cwd: string, base: string) => Promise<void>;
 }
 
 // Git arguments are always passed directly, never through a shell. Disabling
@@ -61,7 +62,7 @@ export async function git(cwd: string, args: string[], input?: Buffer): Promise<
 }
 
 // Raw bytes: a patch for a file that is not valid UTF-8 must not be decoded and re-encoded.
-function gitRaw(cwd: string, args: string[], input?: Buffer): Promise<Buffer> {
+export function gitRaw(cwd: string, args: string[], input?: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const child = spawn("git", args, {
       cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, stdio: "pipe",
@@ -178,11 +179,14 @@ async function populateSnapshot(repo: string, sourceCwd: string, worktree: strin
   }
 }
 
-export function patchAcceptanceTarget(repo: string, base: string) {
+export function patchAcceptanceTarget(repo: string, base: string, afterPopulate?: (snapshot: string) => Promise<void>) {
   return {
     repo,
     base_commit: base,
-    populate: (snapshot: string) => populateSnapshot(repo, repo, snapshot, base),
+    populate: async (snapshot: string) => {
+      await populateSnapshot(repo, repo, snapshot, base);
+      await afterPopulate?.(snapshot);
+    },
   };
 }
 
@@ -252,7 +256,9 @@ export async function collectEvidence(input: EvidenceOptions): Promise<Evidence 
     if (evidence.passed && opts.acceptance) {
       const base = evidence.base_commit;
       const sourceRepo = repo;
-      evidence.acceptance = await opts.acceptance(sourceRepo && base ? patchAcceptanceTarget(sourceRepo, base) : undefined);
+      evidence.acceptance = await opts.acceptance(sourceRepo && base ? patchAcceptanceTarget(sourceRepo, base,
+        opts.onAcceptanceSnapshot && ((snapshot) => opts.onAcceptanceSnapshot!(snapshot, sourceCwd, base)),
+      ) : undefined);
       evidence.passed = evidence.acceptance.passed;
     }
     const falsification = evidence.falsification;

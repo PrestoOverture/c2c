@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -84,7 +84,7 @@ function dockerStub(f: ReturnType<typeof fixture>, script: string, failure?: Fai
   writeFileSync(bin, `#!${process.execPath}
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 const argv = process.argv.slice(2);
 const failure = ${JSON.stringify(failure)};
 const log = ${JSON.stringify(log)};
@@ -134,6 +134,20 @@ if (argv[0] === "exec" && argv.at(-1) === "/acceptance/run.sh") {
   if (${runScript}) {
     while (volume.endsWith("-v2") && existsSync(${JSON.stringify(join(f.root, "hold-revision"))})) await Bun.sleep(20);
     if (existsSync(work + "/pause.txt")) await Bun.sleep(120_000);
+    const probeRoot = ${JSON.stringify(f.root)};
+    const hold = probeRoot + "/hold-probe";
+    if (existsSync(hold) && readFileSync(work + "/code.js", "utf8").includes('feature = "base"')) {
+      await new Promise((resolve) => {
+        function release() {
+          if (existsSync(hold)) return;
+          watcher.close();
+          resolve();
+        }
+        const watcher = watch(probeRoot, release);
+        writeFileSync(probeRoot + "/probe-entered", "");
+        release();
+      });
+    }
     const result = spawnSync("sh", [state(volume)], {
       cwd: work, env: { C2C_OUT: out }, stdio: "inherit",
     });
@@ -385,7 +399,7 @@ function gateEnv(f: ReturnType<typeof fixture>) {
   };
 }
 
-function submitGate(f: ReturnType<typeof fixture>, package_id: string, name: string, extra = {}) {
+function submitGate(f: ReturnType<typeof fixture>, package_id: string | undefined, name: string, extra = {}) {
   return {
     cwd: f.input.cwd, goal: `write:${name}`, constraints: [], success_conditions: ["worker writes the requested file"],
     acceptance_package: package_id, ...extra,
@@ -481,6 +495,10 @@ test("keeps the active package through rejection and reruns every done job after
       }));
     }
     expect(results()).toContainEqual(expect.objectContaining({ kind: "acceptance_revision", package_id, version: 2, reason }));
+    const { status } = await runProbe(client, f, { job_id: first.job_id });
+    expect(status.acceptance_probe).toMatchObject({
+      version: 2, hunks: [{ file: "last-edit", status: "proven" }],
+    });
     expect(treeState()).toEqual(before);
     expect(jsonLines(env.MOCK_PROMPT_FILE)).toEqual(workerInputs);
     expect(jsonLines(env.GOAL_SET_LOG)).toEqual(workerGoals);
@@ -717,6 +735,245 @@ test("MCP reports an active acceptance stall and cancels it by job id", async ()
     rmSync(f.root, { recursive: true, force: true });
   }
 }, 35_000);
+
+const probePackage = `#!/bin/sh
+outcome=fail
+if grep -q 'feature = "patch"' code.js; then
+  if grep -q 'unused = "patch"' code.js && [ ! -f extra.js ]; then
+    exit 1
+  fi
+  outcome=pass
+fi
+printf '{"test":"feature","kind":"new","outcome":"%s"}\\n' "$outcome" > "$C2C_OUT/results.jsonl"
+`;
+
+function probeFixture() {
+  const f = fixture(probePackage);
+  writeFileSync(join(f.input.cwd, "code.js"),
+    'export const feature = "base";\n' +
+    Array.from({ length: 20 }, (_, index) => `// context ${index}\n`).join("") +
+    'export const unused = "base";\n');
+  f.commit("probe base");
+  return f;
+}
+
+function waitForFileState(path: string, description: string, ready: () => boolean) {
+  return new Promise<void>((resolve, reject) => {
+    const finish = (error?: unknown) => {
+      watcher.close();
+      clearTimeout(deadline);
+      if (error) reject(error);
+      else resolve();
+    };
+    const check = () => {
+      try {
+        if (ready()) finish();
+      } catch (error) {
+        finish(error);
+      }
+    };
+    // Subscribe before reading so even a transition during setup is observed.
+    const watcher = watch(dirname(path), check);
+    const deadline = setTimeout(() => finish(new Error(`timed out waiting for ${description}`)), 60_000);
+    watcher.once("error", finish);
+    check();
+  });
+}
+
+const probeJobFile = (f: ReturnType<typeof fixture>, id: string) => join(f.root, "jobs", `${id}.json`);
+const readRecord = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+
+async function waitForProbeJob(client: Client, f: ReturnType<typeof fixture>, id: string) {
+  const path = probeJobFile(f, id);
+  await waitForFileState(path, `probe fixture job ${id} to finish`, () =>
+    ["done", "error", "timeout"].includes(readRecord(path).state));
+  const status = await call(client, "codex_status", { job_id: id });
+  expect(status.state).toBe("done");
+  return status;
+}
+
+async function startProbeFixture(client: Client, f: ReturnType<typeof probeFixture>, package_id: string, isolation?: "worktree") {
+  const path = join(f.metadata, `${package_id}.json`);
+  await waitForFileState(path, `probe fixture package ${package_id} to finish checking`, () =>
+    readRecord(path).state !== "checking");
+  expect((await call(client, "codex_acceptance_status", { package_id })).state).toBe("frozen");
+  const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, "probe", {
+    goal: "fixture:probe", isolation, test_paths: ["tests/**"],
+  }));
+  const job = await waitForProbeJob(client, f, job_id);
+  expect(job.evidence).toMatchObject({ passed: true, acceptance: { passed: true } });
+  expect(job).not.toHaveProperty("acceptance_probe");
+  return { job_id, job };
+}
+
+function probeCompletion(client: Client, f: ReturnType<typeof fixture>, job_id: string) {
+  const path = probeJobFile(f, job_id);
+  const previous = statSync(path).ino;
+  return async () => {
+    // The store atomically replaces the job record. An earlier probe's done
+    // result can still be on disk while the current probe is running.
+    await waitForFileState(path, `probe for job ${job_id} to settle`, () =>
+      statSync(path).ino !== previous && readRecord(path).acceptanceProbe?.state === "done");
+    const status = await call(client, "codex_status", { job_id });
+    expect(status.acceptance_probe?.state).toBe("done");
+    expect(status.acceptance).toBeUndefined();
+    return status;
+  };
+}
+
+async function runProbe(
+  client: Client, f: ReturnType<typeof fixture>, input: { job_id: string; hunks?: number[]; max_runs?: number },
+) {
+  const completed = probeCompletion(client, f, input.job_id);
+  const started = await call(client, "codex_acceptance_probe", input);
+  return { started, status: await completed() };
+}
+
+function waitForProbeEntry(f: ReturnType<typeof fixture>) {
+  const entered = join(f.root, "probe-entered");
+  return waitForFileState(entered, "the fake engine to enter the held probe", () => existsSync(entered));
+}
+
+test("probes only selected production hunks serially and leaves evidence and merge eligibility intact", async () => {
+  const f = probeFixture();
+  const { bin, log } = dockerStub(f, probePackage, undefined, true);
+  const hold = join(f.root, "hold-probe");
+  const env = { ...gateEnv(f), C2C_DOCKER_BIN: bin };
+  let client: Client | undefined;
+  try {
+    client = await connect(f, env);
+    const { package_id } = await call(client, "codex_acceptance_freeze", { ...f.input, network: "none" });
+    const { job_id, job } = await startProbeFixture(client, f, package_id, "worktree");
+    const before = f.git("worktree", "list", "--porcelain");
+    const branch = f.git("rev-parse", job.isolation.branch);
+    const worktreeStatus = () => f.git("-C", job.isolation.worktree_path, "status", "--porcelain=v2");
+    const worktreeBefore = worktreeStatus();
+    const prompts = jsonLines(env.MOCK_PROMPT_FILE);
+    const callCount = dockerCalls(log).length;
+    writeFileSync(hold, "");
+    const completed = probeCompletion(client, f, job_id);
+    const started = await call(client, "codex_acceptance_probe", { job_id, max_runs: 2 });
+    await waitForProbeEntry(f);
+    expect(started).toMatchObject({
+      state: "running", max_runs: 2,
+      hunks: [
+        { index: 0, file: "code.js", line_start: 1, line_end: 4, comment_only: false },
+        { index: 1, file: "code.js", line_start: 19, line_end: 22, comment_only: false },
+        { index: 3, file: "extra.js", comment_only: false },
+      ],
+      comment_only: [{ index: 2, file: "comments.js", comment_only: true }, { index: 4, file: "notes.md", comment_only: true }],
+    });
+    rmSync(hold);
+    const status = await completed();
+    expect(status.state).toBe(job.state);
+    expect(status.evidence).toEqual(job.evidence);
+    expect(status.acceptance_probe.hunks.map(({ status }: { status: string }) => status)).toEqual(["proven", "unproven", "not_run"]);
+    const runs = dockerCalls(log).slice(callCount).filter(([verb]) => verb === "run" || verb === "rm");
+    expect(runs.map(([verb]) => verb)).toEqual(["run", "rm", "run", "rm"]);
+    for (const i of [0, 2]) {
+      const args = runs[i];
+      expect(runs[i + 1]).toEqual(["rm", "-f", args[args.indexOf("--name") + 1]]);
+      expect(existsSync(args.find((arg) => arg.endsWith(":/work"))!.slice(0, -6))).toBe(false);
+    }
+    expect(f.git("worktree", "list", "--porcelain")).toBe(before);
+    expect(f.git("rev-parse", job.isolation.branch)).toBe(branch);
+    expect(worktreeStatus()).toBe(worktreeBefore);
+    expect(jsonLines(env.MOCK_PROMPT_FILE)).toEqual(prompts);
+
+    await client.close();
+    client = await connect(f, env);
+    expect((await call(client, "codex_result", { job_id })).acceptance_probe).toEqual(status.acceptance_probe);
+
+    const uncappedStart = dockerCalls(log).length;
+    const all = (await runProbe(client, f, { job_id })).status.acceptance_probe;
+    expect(all.max_runs).toBe(10);
+    expect(all.hunks.map(({ status }: { status: string }) => status)).toEqual(["proven", "unproven", "infra_error"]);
+    expect(dockerCalls(log).slice(uncappedStart).filter(([verb]) => verb === "run")).toHaveLength(3);
+
+    const selectionStart = dockerCalls(log).length;
+    const selected = (await runProbe(client, f, { job_id, hunks: [3] })).status.acceptance_probe;
+    expect(selected).toMatchObject({
+      max_runs: 10, hunks: [{ index: 3, status: "infra_error", infra_error: "results failed" }], comment_only: [],
+    });
+    expect(dockerCalls(log).slice(selectionStart).filter(([verb]) => verb === "run")).toHaveLength(1);
+
+    const { job_id: failed } = await call(client, "codex_implement", submitGate(f, package_id, "wrong", { isolation: "worktree" }));
+    expect((await waitForProbeJob(client, f, failed)).evidence.acceptance.passed).toBe(false);
+    const { job_id: noEvidence } = await call(client, "codex_implement", submitGate(f, undefined, "wrong", { isolation: "worktree" }));
+    expect((await waitForProbeJob(client, f, noEvidence)).evidence).toBeNull();
+    const rejectedStart = dockerCalls(log).length;
+    for (const id of [failed, noEvidence]) {
+      const rejected = await client.callTool({ name: "codex_acceptance_probe", arguments: { job_id: id } });
+      expect(rejected.isError).toBe(true);
+      expect(JSON.stringify(rejected.content)).toContain("passing acceptance evidence");
+    }
+    expect(dockerCalls(log)).toHaveLength(rejectedStart);
+    expect(await call(client, "codex_merge", { job_id })).toMatchObject({ status: "merged", evidence: { passed: true } });
+  } finally {
+    rmSync(hold, { force: true });
+    await client?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 120_000);
+
+test("cancels an in-place job's probe and rejects overlapping requests", async () => {
+  const f = probeFixture();
+  const { bin, log } = dockerStub(f, probePackage, undefined, true);
+  const hold = join(f.root, "hold-probe");
+  let client: Client | undefined;
+  try {
+    client = await connect(f, { ...gateEnv(f), C2C_DOCKER_BIN: bin });
+    const { package_id } = await call(client, "codex_acceptance_freeze", f.input);
+    const { job_id, job } = await startProbeFixture(client, f, package_id);
+    const feature = join(f.input.cwd, "code.js");
+    writeFileSync(feature, "later changes in the shared tree\n");
+    writeFileSync(hold, "");
+    const start = dockerCalls(log).length;
+    const completed = probeCompletion(client, f, job_id);
+    await call(client, "codex_acceptance_probe", { job_id, hunks: [0, 1] });
+    await waitForProbeEntry(f);
+    expect((await call(client, "codex_status", { job_id })).acceptance?.step).toBe("probe:0:test");
+    const concurrent = await client.callTool({ name: "codex_acceptance_probe", arguments: { job_id, hunks: [1] } });
+    expect(concurrent.isError).toBe(true);
+    expect(JSON.stringify(concurrent.content)).toContain("already in progress");
+    expect(await call(client, "codex_acceptance_cancel", { job_id })).toEqual({ job_id, state: "infra_error", error: "cancelled" });
+    const settled = await completed();
+    expect(settled).toMatchObject({ state: "done", evidence: job.evidence, acceptance_probe: {
+      state: "done", error: "cancelled",
+      hunks: [{ index: 0, status: "infra_error", infra_error: "cancelled" }, { index: 1, status: "not_run" }],
+    } });
+    expect(dockerCalls(log).slice(start).filter(([verb]) => verb === "run" || verb === "rm").map(([verb]) => verb)).toEqual(["run", "rm"]);
+    expect(readFileSync(feature, "utf8")).toBe("later changes in the shared tree\n");
+  } finally {
+    rmSync(hold, { force: true });
+    await client?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 120_000);
+
+test.skipIf(process.env.C2C_LIVE_DOCKER !== "1")("reports one proven and one unproven hunk with live Docker", async () => {
+  const f = probeFixture();
+  const docker = process.env.C2C_DOCKER_BIN ?? "docker";
+  let client: Client | undefined;
+  let packageId: string | undefined;
+  try {
+    client = await connect(f, gateEnv(f));
+    const { package_id } = await call(client, "codex_acceptance_freeze", { ...f.input, network: "none" });
+    packageId = package_id;
+    const { job_id, job } = await startProbeFixture(client, f, package_id, "worktree");
+    const { status } = await runProbe(client, f, { job_id, hunks: [0, 1] });
+    expect(status).toMatchObject({ state: "done", evidence: job.evidence, acceptance_probe: {
+      state: "done", hunks: [{ index: 0, status: "proven" }, { index: 1, status: "unproven" }],
+    } });
+  } finally {
+    try {
+      await client?.close();
+      if (packageId) execFileSync(docker, ["volume", "rm", `c2c-acc-${packageId}-v1`], { stdio: "ignore" });
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+}, 90_000);
 
 test.skipIf(process.env.C2C_LIVE_DOCKER !== "1")("gates patches and corrects a wrong-package failure with live Docker", async () => {
   const f = fixture(gatePackage);

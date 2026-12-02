@@ -12,7 +12,7 @@ import {
   renderObjectiveDetails,
   type GoalContract,
 } from "./contracts.ts";
-import { startJob, getJob, listJobs, getQueuePosition, mergeJob, recheckRevisedJobs, type Job, type JobConfig } from "./jobs.ts";
+import { startJob, getJob, listJobs, getQueuePosition, mergeJob, probeJob, recheckRevisedJobs, type Job, type JobConfig } from "./jobs.ts";
 import { readCodexConfig } from "./config.ts";
 import { scopeOverlap } from "./scope-overlap.ts";
 import { createAcceptanceStore } from "./acceptance.ts";
@@ -70,6 +70,7 @@ const objectiveBudgetDescription =
  */
 async function jobSummary(job: Job, transcriptTail = 15) {
   const acceptanceRun = acceptance?.jobStatus(job.id);
+  const acceptanceProbe = acceptance?.probeResult(job.id) ?? job.acceptanceProbe;
   return {
     job_id: job.id,
     kind: job.kind,
@@ -91,6 +92,7 @@ async function jobSummary(job: Job, transcriptTail = 15) {
       acceptance_version: job.acceptancePackage.version,
     } : {}),
     ...(acceptanceRun ? { acceptance: acceptanceRun } : {}),
+    ...(acceptanceProbe ? { acceptance_probe: acceptanceProbe } : {}),
     package_exposed: !!job.packageExposureItems?.length,
     ...(job.packageExposureItems?.length ? { package_exposure_items: [...job.packageExposureItems] } : {}),
     ...(job.isolation ? { isolation: job.isolation } : {}),
@@ -597,10 +599,33 @@ server.registerTool(
 );
 
 server.registerTool(
+  "codex_acceptance_probe",
+  {
+    title: "Probe acceptance coverage by patch hunk",
+    description: "Start an advisory probe for a done job with passing acceptance evidence. List production hunks and run the frozen package on the patch with one hunk reversed per Docker run. Comment and documentation hunks are listed separately. Poll acceptance_probe in codex_status or codex_result for progress and findings.",
+    inputSchema: {
+      job_id: z.string().min(1).describe("Job id with passing acceptance evidence."),
+      hunks: z.array(z.int().nonnegative()).optional().describe("Zero-based indices to probe in patch order. Omit to list and probe all production hunks. Indices include separately listed comment and documentation hunks."),
+      max_runs: z.int().nonnegative().optional().describe("Maximum Docker runs, default 10. Use 0 to list hunks without running them."),
+    },
+  },
+  async ({ job_id, ...options }) => {
+    if (!acceptance) return textResult({ error: "acceptance metadata unavailable" }, true);
+    const job = getJob(job_id);
+    if (!job) return textResult({ error: `unknown job_id ${job_id}` }, true);
+    try {
+      return textResult({ job_id, ...await probeJob(job, acceptance, options) });
+    } catch (error) {
+      return textResult({ error: error instanceof Error ? error.message : "acceptance probe failed" }, true);
+    }
+  },
+);
+
+server.registerTool(
   "codex_acceptance_cancel",
   {
     title: "Cancel an acceptance run",
-    description: 'Stop the active acceptance run on its owning server and record infra_error "cancelled". Provide either package_id for a freeze or job_id for evidence or merge.',
+    description: 'Stop the active acceptance run on its owning server and record infra_error "cancelled". Provide either package_id for a freeze or job_id for evidence, merge, or a probe.',
     inputSchema: {
       package_id: z.string().min(1).optional().describe("Package id returned by codex_acceptance_freeze."),
       job_id: z.string().min(1).optional().describe("Job id of the active acceptance run. Merge uses the latest job in the worktree lineage."),
@@ -623,7 +648,7 @@ server.registerTool(
     title: "Check a Codex job",
     description:
       "Status of a blocked, queued, running, or finished Codex job: dependency, state, queue position, thread id, " +
-      "parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. Active acceptance runs expose step and stalled. The package_exposed flag and package_exposure_items report matching worker activity. " +
+      "parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. Active acceptance runs expose step and stalled. Advisory probe findings appear in acceptance_probe. The package_exposed flag and package_exposure_items report matching worker activity. " +
       "Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note; absent for default jobs. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure.",
     inputSchema: {
       job_id: z.string().describe("Job id returned by codex_implement or codex_rework."),
@@ -644,7 +669,7 @@ server.registerTool(
       "Final result of a finished job: Codex's final message, the parsed structured handoff " +
       "(Changed Files / Validation / Success Conditions / Risks & Deviations — a missing section is " +
       "itself a review failure), server verification evidence (including falsification.unfalsified and changes.tests_modified / out_of_scope / new_unclassified), and final goal state. Read evidence first for " +
-      "mechanical pass/fail, including evidence.acceptance when present; review judges intent and constraints. Read package_exposed and package_exposure_items for matching worker activity. Includes parent_job_id, root_job_id and rework_round. " +
+      "mechanical pass/fail, including evidence.acceptance when present; review judges intent and constraints. Advisory probe findings appear in acceptance_probe. Read package_exposed and package_exposure_items for matching worker activity. Includes parent_job_id, root_job_id and rework_round. " +
       "Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note; evidence includes committed branch changes against that base. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure. Errors if the job is not finished.",
     inputSchema: {
       job_id: z.string().describe("Job id returned by codex_implement or codex_rework."),
@@ -681,6 +706,8 @@ You are the **architect and reviewer**. Codex is the **implementer**. You draft 
 5. **You poll** — \`codex_status\` until terminal. Report progress to the user.
 6. **You review** — read evidence first in \`codex_result\`, including \`evidence.acceptance\` and the \`package_exposed\` flag with any matching items. Then read the handoff and check advisory \`scope_overlap\` for planned/changed files shared with other unmerged isolated jobs. Review judges intent (see Review below).
 7. **User approves** your findings.
+
+After acceptance passes, optionally call \`codex_acceptance_probe\` and review the \`unproven\` hunks in \`acceptance_probe\`.
 
 If the implementation fails review, draft a **Delta Contract** describing the failing behavior in contract terms. Never quote the package. Call \`codex_rework\` with the same \`job_id\` and return to polling. If the package is wrong, use \`codex_acceptance_revise\` with corrected staging and a reason. After it freezes, check the updated job evidence.
 
