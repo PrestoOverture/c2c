@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAcceptanceStore } from "../src/acceptance.ts";
@@ -25,6 +25,10 @@ class FakeEngine implements ContainerEngine {
   checksums = Buffer.alloc(0);
   corruptRun?: number;
   beforeStart?: () => Promise<void>;
+  beforeTest?: (run: ContainerRun, opts: Parameters<ContainerEngine["exec"]>[2]) => Promise<void>;
+  cpu = 0;
+  samples = 0;
+  expectedScratchBytes: number[] = [];
   constructor(private readonly results: (string | undefined)[] = [novel("fail"), novel("fail")]) {}
 
   async fill(_pkg: unknown, source: string) {
@@ -38,11 +42,11 @@ class FakeEngine implements ContainerEngine {
 
   async start(run: ContainerRun) {
     this.seen.push(run);
-    this.runs.set(run.name, run);
     await this.beforeStart?.();
+    this.runs.set(run.name, run);
   }
 
-  async exec(name: string, args: string[]) {
+  async exec(name: string, args: string[], opts: Parameters<ContainerEngine["exec"]>[2]) {
     const run = this.runs.get(name)!;
     const index = this.seen.indexOf(run);
     let stdout = Buffer.alloc(0);
@@ -50,12 +54,21 @@ class FakeEngine implements ContainerEngine {
       stdout = this.corruptRun === index ? Buffer.alloc(0) : this.checksums;
     }
     if (args[1] === "/acceptance/run.sh") {
+      await this.beforeTest?.(run, opts);
       expect(readFileSync(join(run.snapshot, "tracked"), "utf8")).toBe("base");
       const output = this.results[index];
       if (output !== undefined) writeFileSync(join(run.out, "results.jsonl"), output);
+      this.expectedScratchBytes.push(
+        statSync(join(run.snapshot, ".git")).size + Buffer.byteLength("basesubdirectory") + Buffer.byteLength(output ?? ""),
+      );
       return { exit_code: 7, duration_ms: 5, stdout };
     }
     return { exit_code: 0, duration_ms: 3, stdout };
+  }
+
+  async sampleCpu(name: string) {
+    this.samples++;
+    return this.runs.has(name) ? this.cpu : undefined;
   }
 
   async remove(name: string) {
@@ -100,6 +113,14 @@ async function done(store: Store, id: string) {
   throw new Error("timed out waiting for acceptance checks");
 }
 
+async function until(check: () => boolean) {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    if (check()) return;
+    await Bun.sleep(10);
+  }
+  throw new Error("timed out waiting for acceptance activity");
+}
+
 test("freezes two base failures and passing keep tests, persisting only metadata", async () => {
   const results = novel("fail") + kept("pass");
   const f = fixture(new FakeEngine([results, kept("pass") + novel("fail")]));
@@ -113,8 +134,10 @@ test("freezes two base failures and passing keep tests, persisting only metadata
   expect(result.digest).toBe(sha(`${sha(privateContents)}  ./${privateFile}\n${sha(script)}  ./run.sh\n`));
   expect(result.base_check.problems).toEqual([]);
   expect(result.base_check.runs).toHaveLength(2);
-  for (const run of result.base_check.runs) {
-    expect(run).toMatchObject({ setup_duration_ms: 6, test_duration_ms: 5, exit_code: 7 });
+  for (const [index, run] of result.base_check.runs.entries()) {
+    expect(run).toMatchObject({
+      setup_duration_ms: 6, test_duration_ms: 5, scratch_bytes: f.engine.expectedScratchBytes[index], exit_code: 7,
+    });
     expect(run.tests).toContainEqual({ test: "feature", item: "SC1", kind: "new", outcome: "fail" });
   }
   expect(f.engine.seen[0].snapshot).not.toBe(f.engine.seen[1].snapshot);
@@ -124,6 +147,98 @@ test("freezes two base failures and passing keep tests, persisting only metadata
     expect(stored).not.toContain(secret);
   }
   expect(createAcceptanceStore(f.metadata, f.engine).status(started.package_id)?.state).toBe("frozen");
+});
+
+test("reports stalls without stopping and clears them on file growth and command output", async () => {
+  const f = fixture();
+  const watchMs = process.env.C2C_ACCEPTANCE_WATCH_MS;
+  const stallMs = process.env.C2C_ACCEPTANCE_STALL_MS;
+  process.env.C2C_ACCEPTANCE_WATCH_MS = "10";
+  process.env.C2C_ACCEPTANCE_STALL_MS = "100";
+  let output: (() => void) | undefined;
+  f.engine.cpu = 1.5;
+  f.engine.beforeTest = (_run, opts) => new Promise((_resolve, reject) => {
+    output = opts!.onOutput!;
+    opts!.signal!.addEventListener("abort", () => reject(opts!.signal!.reason), { once: true });
+  });
+  let id: string | undefined;
+  try {
+    id = (await f.store.freeze(f.input)).package_id;
+    const status = () => f.store.status(id!)!;
+    await until(() => !!output);
+    const run = f.engine.seen[0];
+    await Bun.sleep(200);
+    expect(f.engine.samples).toBeGreaterThan(2);
+    expect(status().stalled).not.toBe(true);
+
+    f.engine.cpu = 0;
+    await until(() => status().stalled === true);
+    await Bun.sleep(200);
+    expect(status()).toMatchObject({ state: "checking", step: "base_1:test", stalled: true });
+    expect(f.engine.runs.has(run.name)).toBe(true);
+
+    writeFileSync(join(run.out, "progress"), "made progress");
+    await until(() => status().stalled === false);
+    await until(() => status().stalled === true);
+    output!();
+    expect(status().stalled).toBe(false);
+
+    await expect(f.store.cancel(id)).resolves.toMatchObject({ state: "infra_error", error: "cancelled" });
+    expect(status()).toMatchObject({ state: "infra_error", error: "cancelled", stalled: false });
+    expect(createAcceptanceStore(f.metadata, f.engine).status(id)).toMatchObject({
+      state: "infra_error", error: "cancelled",
+    });
+    expect(status().base_check.runs).toEqual([expect.objectContaining({
+      infra_error: "cancelled", test_duration_ms: expect.any(Number), scratch_bytes: expect.any(Number),
+    })]);
+    expect(f.engine.seen).toHaveLength(1);
+    expect(f.engine.runs.size).toBe(0);
+    expect(existsSync(run.out)).toBe(false);
+    expect(existsSync(run.snapshot)).toBe(false);
+  } finally {
+    if (watchMs === undefined) delete process.env.C2C_ACCEPTANCE_WATCH_MS;
+    else process.env.C2C_ACCEPTANCE_WATCH_MS = watchMs;
+    if (stallMs === undefined) delete process.env.C2C_ACCEPTANCE_STALL_MS;
+    else process.env.C2C_ACCEPTANCE_STALL_MS = stallMs;
+    if (id && f.store.status(id)?.state === "checking") await f.store.cancel(id);
+  }
+}, 15_000);
+
+test("cancellation during container creation removes the container once it exists", async () => {
+  const f = fixture();
+  let release!: () => void;
+  const starting = new Promise<void>((resolve) => { release = resolve; });
+  f.engine.beforeStart = () => starting;
+  const { package_id } = await f.store.freeze(f.input);
+  try {
+    await until(() => f.engine.seen.length === 1);
+    const cancelled = f.store.cancel(package_id);
+    release();
+    await expect(cancelled).resolves.toMatchObject({ state: "infra_error", error: "cancelled" });
+    expect(f.store.status(package_id)?.state).toBe("infra_error");
+    expect(f.engine.runs.size).toBe(0);
+    expect(f.engine.seen).toHaveLength(1);
+  } finally {
+    release();
+    await done(f.store, package_id);
+  }
+});
+
+test("refuses to start when temp volume free space is below the configured floor", async () => {
+  const f = fixture();
+  const minimum = process.env.C2C_MIN_FREE_GB;
+  const { bavail, bsize } = statfsSync(tmpdir());
+  process.env.C2C_MIN_FREE_GB = String(Math.ceil(bavail * bsize / 1024 ** 3) + 1);
+  try {
+    const { package_id } = await f.store.freeze(f.input);
+    expect(await done(f.store, package_id)).toMatchObject({
+      state: "infra_error", error: expect.stringContaining("insufficient free space"),
+    });
+    expect(f.engine.seen).toEqual([]);
+  } finally {
+    if (minimum === undefined) delete process.env.C2C_MIN_FREE_GB;
+    else process.env.C2C_MIN_FREE_GB = minimum;
+  }
 });
 
 type Problems = NonNullable<ReturnType<Store["status"]>>["base_check"]["problems"];

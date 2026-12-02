@@ -4,7 +4,7 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { git } from "./evidence.ts";
-import { DockerCommandError, DockerEngine, runAcceptance, type AcceptanceNetwork, type ContainerEngine, type RunTiming } from "./runner.ts";
+import { DockerCommandError, DockerEngine, ownerExited, runAcceptance, type AcceptanceNetwork, type ContainerEngine, type RunTiming } from "./runner.ts";
 
 interface FreezeInput {
   cwd: string;
@@ -49,6 +49,7 @@ interface AcceptanceRecord {
   volume: string;
   state: "checking" | "frozen" | "rejected" | "infra_error";
   step: string;
+  stalled?: boolean;
   base_check: { runs: RunReport[]; problems: TestProblem[] };
   error?: string;
   output_tail?: string;
@@ -160,6 +161,7 @@ export function createAcceptanceStore(
   engine: ContainerEngine = new DockerEngine(),
 ) {
   const records = new Map<string, AcceptanceRecord>();
+  const active = new Map<string, { controller: AbortController; done: Promise<void> }>();
   const recordPath = (id: string) => join(dir, `${id}.json`);
   const packageId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
@@ -204,14 +206,7 @@ export function createAcceptanceStore(
       if (!file.endsWith(".json")) continue;
       const id = file.slice(0, -5);
       const record = read(id);
-      if (record?.state !== "checking" || !Number.isSafeInteger(record.owner_pid) || record.owner_pid <= 0) continue;
-      try {
-        process.kill(record.owner_pid, 0);
-        continue;
-      } catch (error) {
-        // EPERM also indicates a live process.
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue;
-      }
+      if (record?.state !== "checking" || !ownerExited(record.owner_pid)) continue;
       // The owner may have saved its verdict and exited since the first read.
       const latest = read(id);
       if (latest?.state !== "checking" || latest.owner_pid !== record.owner_pid) continue;
@@ -225,13 +220,17 @@ export function createAcceptanceStore(
     try { persist(record); } catch { finish(record, "infra_error", "metadata write failed"); }
   }
 
-  async function checkBase(record: AcceptanceRecord) {
+  async function checkBase(record: AcceptanceRecord, signal: AbortSignal) {
     try {
       const { runs } = record.base_check;
       for (let run = 1; run <= 2; run++) {
         const { results, test_output_tail, ...runReport } = await runAcceptance(
           engine, record, (output) => containerDigest(output) === record.digest,
-          (step) => { record.step = `base_${run}:${step}`; },
+          {
+            signal,
+            onStep: (step) => { record.step = `base_${run}:${step}`; },
+            onStall: (stalled) => { record.stalled = stalled; },
+          },
         );
         const report: RunReport = runReport;
         if (results) {
@@ -245,6 +244,10 @@ export function createAcceptanceStore(
           report.output_tail ??= test_output_tail;
         }
         runs.push(report);
+        if (signal.aborted) {
+          finish(record, "infra_error", report.infra_error ?? "cancelled");
+          return;
+        }
       }
       const [first, second] = runs;
       if (first.infra_error || second.infra_error || !first.tests || !second.tests) {
@@ -255,8 +258,9 @@ export function createAcceptanceStore(
       }
     } catch {
       finish(record, "infra_error", "base check failed");
+    } finally {
+      persistVerdict(record);
     }
-    persistVerdict(record);
   }
 
   return {
@@ -314,13 +318,26 @@ export function createAcceptanceStore(
       }
       try {
         await engine.fill(record, sourceDir);
-        setImmediate(() => { void checkBase(record); });
+        const controller = new AbortController();
+        const done = new Promise<void>((resolve) => setImmediate(resolve))
+          .then(() => checkBase(record, controller.signal))
+          .finally(() => { active.delete(package_id); });
+        active.set(package_id, { controller, done });
       } catch (error) {
         finish(record, "infra_error", "package copy failed");
         if (error instanceof DockerCommandError) record.output_tail = error.output_tail;
         persistVerdict(record);
       }
       return accepted;
+    },
+    async cancel(id: string) {
+      const check = active.get(id);
+      const record = records.get(id);
+      if (!check || record?.state !== "checking") throw new Error("no active acceptance run for package_id on this server");
+      check.controller.abort();
+      await check.done;
+      if (record.error !== "cancelled") throw new Error(record.error ?? "acceptance cancellation failed");
+      return { package_id: id, state: record.state, error: record.error };
     },
     status: (id: string) => records.get(id) ?? read(id),
   };

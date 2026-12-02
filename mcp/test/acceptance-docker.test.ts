@@ -43,9 +43,15 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
 }
 
 async function done(client: Client, package_id: string) {
+  return await waitForStatus(client, package_id, (status) => status.state !== "checking");
+}
+
+async function waitForStatus(
+  client: Client, package_id: string, check: (status: { state: string; stalled?: boolean; step: string }) => boolean,
+) {
   for (let i = 0; i < 600; i++) {
     const status = await call(client, "codex_acceptance_status", { package_id });
-    if (status.state !== "checking") return status;
+    if (check(status)) return status;
     await Bun.sleep(50);
   }
   throw new Error("timed out waiting for acceptance checks");
@@ -61,10 +67,12 @@ function dockerStub(f: ReturnType<typeof fixture>, script: string, failure?: Fai
   const log = join(f.root, "argv.jsonl");
   const digest = createHash("sha256").update(script).digest("hex");
   writeFileSync(bin, `#!${process.execPath}
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 const argv = process.argv.slice(2);
 const failure = ${JSON.stringify(failure)};
 appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + "\\n");
+const orphans = ${JSON.stringify(join(f.root, "orphans"))};
+if (argv[0] === "ps" && existsSync(orphans)) process.stdout.write(readFileSync(orphans));
 if ((failure === "create" && argv[0] === "container") || (failure === "run" && argv[0] === "run")) {
   process.stderr.write(${JSON.stringify(dockerStderr)});
   process.exit(1);
@@ -74,7 +82,7 @@ if (failure === "create" && argv[0] === "rm") {
   process.exit(1);
 }
 const mounts = argv.filter((_, index) => argv[index - 1] === "-v");
-if (argv[0] === "run") writeFileSync(${JSON.stringify(log + ".out")}, mounts.at(-1).slice(0, -5));
+if (argv[0] === "run") writeFileSync(${JSON.stringify(log + ".out")}, mounts.find((mount) => mount.endsWith(":/out")).slice(0, -5));
 if (argv[0] === "exec" && argv.includes("find")) process.stdout.write(${JSON.stringify(`./run.sh\0${digest}  ./run.sh\n`)});
 if (argv[0] === "exec" && argv.includes("first setup")) {
   process.stdout.write(${JSON.stringify(privateOutput[0])});
@@ -82,7 +90,6 @@ if (argv[0] === "exec" && argv.includes("first setup")) {
   if (failure === "setup") process.exit(4);
 }
 if (argv[0] === "exec" && argv.at(-1) === "/acceptance/run.sh") {
-  const { readFileSync } = await import("node:fs");
   const out = readFileSync(${JSON.stringify(log + ".out")}, "utf8");
   process.stdout.write(${JSON.stringify(privateOutput[0])});
   process.stderr.write(${JSON.stringify(privateOutput[1])});
@@ -93,6 +100,10 @@ if (argv[0] === "exec" && argv.at(-1) === "/acceptance/run.sh") {
 }
 `, { mode: 0o700 });
   return { bin, log };
+}
+
+function dockerCalls(log: string): string[][] {
+  return readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 }
 
 function expectNoDiagnosticsOnDisk(dir: string, ...output: string[]) {
@@ -130,12 +141,13 @@ for (const setupFails of [false, true]) {
       expectNoDiagnosticsOnDisk(f.metadata, ...privateOutput);
       const volume = `c2c-acc-${id}-v1`;
       expect(status.volume).toBe(volume);
-      const calls: string[][] = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      const calls = dockerCalls(log).filter(([command]) => command !== "ps");
+      const owner = ["--label", `c2c.acceptance=${id}`, "--label", `c2c.acceptance.owner_pid=${status.owner_pid}`];
       const [createVolume, createHelper, copy, removeHelper] = calls;
       const helper = createHelper[3];
       expect(createVolume).toEqual(["volume", "create", volume]);
       expect(createHelper).toEqual([
-        "container", "create", "--name", helper,
+        "container", "create", "--name", helper, ...owner,
         "--mount", `type=volume,source=${volume},target=/dst,volume-nocopy`, "--entrypoint", "sh", "alpine",
       ]);
       expect(copy).toEqual(["cp", f.input.source_dir + "/.", helper + ":/dst"]);
@@ -145,12 +157,12 @@ for (const setupFails of [false, true]) {
       expect(runs[0][3]).not.toBe(runs[1][3]);
       for (const run of runs) {
         const name = run[3];
-        const snapshot = run[11].slice(0, -6);
-        const out = run[15].slice(0, -5);
+        const snapshot = run[13].slice(0, -6);
+        const out = run[17].slice(0, -5);
         expect(snapshot).toEndWith("/snapshot");
         expect(out).toEndWith("/out");
         expect(run).toEqual([
-          "run", "-d", "--name", name, "--label", `c2c.acceptance=${id}`, "--network", "none", "--tmpfs", "/tmp",
+          "run", "-d", "--name", name, ...owner, "--network", "none", "--tmpfs", "/tmp",
           "-v", `${snapshot}:/work`, "-v", `${volume}:/acceptance:ro`, "-v", `${out}:/out`,
           "-e", "HOME=/tmp/home", "-e", "TMPDIR=/tmp", "-e", "C2C_ACCEPTANCE=/acceptance", "-e", "C2C_OUT=/out",
           "-w", "/work", "--entrypoint", "sleep", "alpine", "infinity",
@@ -172,6 +184,101 @@ for (const setupFails of [false, true]) {
       rmSync(f.root, { recursive: true, force: true });
     }
   }, 15_000);
+}
+
+test("server startup removes only labelled containers whose owner PID is gone", async () => {
+  const script = "# private script body\n";
+  const f = fixture(script);
+  const { bin, log } = dockerStub(f, script);
+  const live = "a".repeat(64);
+  const dead = "b".repeat(64);
+  const unknown = "c".repeat(64);
+  const deadPid = Number(execFileSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" }));
+  expect(() => process.kill(deadPid, 0)).toThrow();
+  writeFileSync(join(f.root, "orphans"), `${live} ${process.pid}\n${dead} ${deadPid}\n${unknown} \n`);
+  let client: Client | undefined;
+  try {
+    client = await connect(f, { C2C_DOCKER_BIN: bin });
+    const deadline = performance.now() + 10_000;
+    while (performance.now() < deadline) {
+      if (existsSync(log) && dockerCalls(log).some(([command]) => command === "rm")) break;
+      await Bun.sleep(25);
+    }
+    expect(existsSync(log)).toBe(true);
+    expect(dockerCalls(log)).toEqual([
+      ["ps", "-a", "--no-trunc", "--filter", "label=c2c.acceptance", "--format", '{{.ID}} {{.Label "c2c.acceptance.owner_pid"}}'],
+      ["rm", "-f", dead],
+    ]);
+  } finally {
+    await client?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("passes each declared dependency cache to Docker with :ro", async () => {
+  const script = "# private script body\n";
+  const f = fixture(script);
+  const { bin, log } = dockerStub(f, script);
+  const first = join(f.root, "download cache");
+  const second = join(f.root, "other cache");
+  mkdirSync(first);
+  mkdirSync(second);
+  let client: Client | undefined;
+  try {
+    client = await connect(f, {
+      C2C_DOCKER_BIN: bin, C2C_ACCEPTANCE_CACHE_MOUNTS: `${first}:/cache/deps,${second}:/cache-other`,
+    });
+    const { package_id } = await call(client, "codex_acceptance_freeze", f.input);
+    expect((await done(client, package_id)).state).toBe("frozen");
+    const runs = dockerCalls(log).filter(([command]) => command === "run");
+    expect(runs).toHaveLength(2);
+    for (const args of runs) {
+      const mounts = args.filter((_, index) => args[index - 1] === "-v");
+      expect(mounts.slice(3)).toEqual([`${first}:/cache/deps:ro`, `${second}:/cache-other:ro`]);
+    }
+  } finally {
+    await client?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+const invalidMounts: [string, (cache: string, repo: string) => string][] = [
+  ["relative source", () => "cache:/cache"],
+  ["missing source", (cache) => `${cache}/missing:/cache`],
+  ["repository source", (_cache, repo) => `${repo}:/cache`],
+  ["relative destination", (cache) => `${cache}:cache`],
+  ["writable suffix", (cache) => `${cache}:/cache:rw`],
+  ["root destination", (cache) => `${cache}:/`],
+];
+for (const dir of ["/work", "/acceptance", "/out", "/tmp"]) {
+  invalidMounts.push(
+    [dir, (cache) => `${cache}:${dir}`],
+    [`${dir} descendant`, (cache) => `${cache}:/cache/..${dir}/deps`],
+  );
+}
+
+for (const [name, mount] of invalidMounts) {
+  test(`rejects an acceptance cache mount with ${name}`, async () => {
+    const script = "# private script body\n";
+    const f = fixture(script);
+    const cache = join(f.root, "cache");
+    mkdirSync(cache);
+    const { bin, log } = dockerStub(f, script);
+    let client: Client | undefined;
+    try {
+      client = await connect(f, {
+        C2C_DOCKER_BIN: bin, C2C_ACCEPTANCE_CACHE_MOUNTS: mount(cache, f.input.cwd),
+      });
+      const { package_id } = await call(client, "codex_acceptance_freeze", f.input);
+      expect(await done(client, package_id)).toMatchObject({
+        state: "infra_error", error: expect.stringContaining("invalid acceptance cache mount"),
+      });
+      expect(dockerCalls(log).some(([command]) => command === "run")).toBe(false);
+    } finally {
+      await client?.close();
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
 }
 
 for (const failure of ["create", "run", "missing", "invalid"] as const) {
@@ -239,6 +346,45 @@ exit 1
     try {
       await client?.close();
       if (volume) execFileSync(docker, ["volume", "rm", volume], { stdio: "ignore" });
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+}, 90_000);
+
+test.skipIf(process.env.C2C_LIVE_DOCKER !== "1")("reports a sleeping live run as stalled and cancels it through MCP", async () => {
+  const f = fixture("#!/bin/sh\nexec sleep 120\n");
+  const docker = process.env.C2C_DOCKER_BIN ?? "docker";
+  const containers = (id: string) => execFileSync(docker, ["ps", "-aq", "--filter", `label=c2c.acceptance=${id}`], {
+    encoding: "utf8",
+  }).trim().split("\n").filter(Boolean);
+  let client: Client | undefined;
+  let id: string | undefined;
+  try {
+    client = await connect(f, { C2C_ACCEPTANCE_WATCH_MS: "100", C2C_ACCEPTANCE_STALL_MS: "1500" });
+    const started = await call(client, "codex_acceptance_freeze", { ...f.input, network: "none" });
+    const packageId: string = started.package_id;
+    id = packageId;
+    await waitForStatus(client, packageId, (status) => status.step === "base_1:test" && status.stalled === true);
+    const running = containers(packageId);
+    expect(running).toHaveLength(1);
+    expect(execFileSync(docker, ["inspect", "--format", "{{.State.Running}}", running[0]], { encoding: "utf8" }).trim()).toBe("true");
+    const cancelled = await call(client, "codex_acceptance_cancel", { package_id: packageId });
+    expect(cancelled).toMatchObject({ state: "infra_error", error: "cancelled" });
+    const status = await call(client, "codex_acceptance_status", { package_id: packageId });
+    expect(status).toMatchObject({ state: "infra_error", error: "cancelled", stalled: false });
+    expect(status.base_check.runs).toEqual([expect.objectContaining({
+      infra_error: "cancelled", setup_duration_ms: 0, test_duration_ms: expect.any(Number), scratch_bytes: expect.any(Number),
+    })]);
+    expect(containers(packageId)).toEqual([]);
+  } finally {
+    try {
+      await client?.close();
+      if (id) {
+        const left = containers(id);
+        if (left.length) execFileSync(docker, ["rm", "-f", ...left], { stdio: "ignore" });
+        execFileSync(docker, ["volume", "rm", `c2c-acc-${id}-v1`], { stdio: "ignore" });
+      }
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }
