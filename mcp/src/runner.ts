@@ -18,6 +18,7 @@ export interface ContainerRun extends PackageVolume {
   name: string;
   network: AcceptanceNetwork;
   repo: string;
+  source_repo?: string;
   snapshot: string;
   out: string;
 }
@@ -100,8 +101,8 @@ async function cacheMounts(run: ContainerRun) {
     const source = await realpath(host).catch(() => {
       throw new RunPreflightError("invalid acceptance cache mount: host path does not exist");
     });
-    if (source.includes(":") || [run.repo, run.snapshot, run.out].some(
-      (dir) => contains(dir, source) || contains(source, dir),
+    if (source.includes(":") || [run.repo, run.source_repo, run.snapshot, run.out].some(
+      (dir) => dir && (contains(dir, source) || contains(source, dir)),
     )) {
       throw new RunPreflightError("invalid acceptance cache mount: host path must be separate from the repository and scratch directories");
     }
@@ -223,6 +224,7 @@ export class DockerEngine implements ContainerEngine {
 
 interface RunSpec extends PackageVolume {
   repo: string;
+  source_repo?: string;
   base_commit: string;
   network: AcceptanceNetwork;
   setup_commands: string[];
@@ -296,10 +298,11 @@ export async function runAcceptance(
   engine: ContainerEngine,
   pkg: RunSpec,
   verifyDigest: (output: Buffer) => boolean,
-  { signal, onStep, onStall }: {
+  { signal, onStep, onStall, populate }: {
     signal: AbortSignal;
     onStep: (step: string) => void;
     onStall: (stalled: boolean) => void;
+    populate?: (snapshot: string) => Promise<void>;
   },
 ): Promise<RunTiming & { results?: Buffer; infra_error?: string; output_tail?: string; test_output_tail?: string }> {
   const timing: RunTiming = { setup_duration_ms: 0, scratch_bytes: 0 };
@@ -351,7 +354,8 @@ export async function runAcceptance(
     snapshot = join(temp, "snapshot");
     out = join(temp, "out");
     await mkdir(out);
-    await checkoutSnapshot(pkg.repo, snapshot, pkg.base_commit);
+    if (populate) await populate(snapshot);
+    else await checkoutSnapshot(pkg.repo, snapshot, pkg.base_commit);
 
     advance("container");
     startAttempted = true;

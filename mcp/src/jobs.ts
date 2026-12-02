@@ -11,6 +11,7 @@ import { collectEvidence, type Evidence } from "./evidence.ts";
 import { appendMergeOutcome, appendOutcome } from "./outcomes.ts";
 import { commitIsolatedWork, isolatedMergeHead, prepareIsolation, syncIsolationTarget, unresolvedSyncFiles, validateIsolation, type Isolation, type TargetSync } from "./isolation.ts";
 import { mergeIsolatedWork, type MergeResult } from "./merge.ts";
+import { acceptanceUnavailable, type AcceptanceGate, type AcceptancePackage, type AcceptanceStore } from "./acceptance.ts";
 
 /**
  * Configuration options governing Codex execution, timeouts, retries, and concurrency.
@@ -112,6 +113,7 @@ export interface Job {
   setup_commands?: string[];
   test_paths?: string[];
   scope?: string[];
+  acceptancePackage?: AcceptancePackage;
   evidence?: Evidence | null;
   /** Resolved execution directory, absent from records saved by older servers. */
   cwd?: string;
@@ -188,6 +190,8 @@ export interface StartJobOptions {
   setup_commands?: string[];
   test_paths?: string[];
   scope?: string[];
+  acceptance_package?: string;
+  acceptanceStore?: AcceptanceStore;
 }
 
 /**
@@ -288,6 +292,12 @@ export function startJob(opts: StartJobOptions): Job {
     throw new Error("sync_target requires a job with worktree isolation and a non-null target_branch");
   }
   if (parent) opts = { ...opts, parentJobId: parent.id };
+  const packageId = opts.acceptance_package ?? (opts.kind === "rework" ? parent?.acceptancePackage?.package_id : undefined);
+  let acceptancePackage: AcceptancePackage | undefined;
+  if (packageId !== undefined) {
+    if (!opts.acceptanceStore) throw new Error("acceptance metadata unavailable");
+    acceptancePackage = opts.acceptanceStore.requireFrozen(packageId, opts.prompt, opts.objective);
+  }
   if (opts.kind === "rework" && parent?.isolation) {
     validateIsolation(parent.isolation, parent.isolationCwd);
     if (mergingWorktrees.has(parent.isolation.worktree_path!)) throw new Error("worktree is being merged");
@@ -318,6 +328,7 @@ export function startJob(opts: StartJobOptions): Job {
     setup_commands: opts.setup_commands,
     test_paths: opts.test_paths,
     scope: opts.scope,
+    ...(acceptancePackage ? { acceptancePackage } : {}),
     evidence: null,
     cwd: opts.config.cwd,
     ...(opts.kind === "rework" && parent?.isolation
@@ -606,6 +617,14 @@ interface AttemptResult {
   processFailure: boolean;
 }
 
+function acceptanceGate(job: Job, store: AcceptanceStore | undefined, phase: "patch" | "merge"): AcceptanceGate | undefined {
+  const pkg = job.acceptancePackage;
+  if (!pkg) return;
+  return async (target) => store
+    ? store.runJob(job.id, pkg, phase, target)
+    : acceptanceUnavailable(pkg, "acceptance metadata unavailable");
+}
+
 /**
  * Manages job attempts, overall execution deadline, and automatic retries for pre-first-turn process crashes.
  *
@@ -635,6 +654,7 @@ async function runJob(job: Job, opts: StartJobOptions) {
   }
   if (job.sync?.status === "conflict") {
     opts = { ...opts, prompt: `${opts.prompt}\n\n### Target Sync\nMerged target ${JSON.stringify(job.sync.target_branch)} (${job.sync.target_commit}) into this job branch. Resolve the merge conflicts in these repo-relative files before finishing:\n${job.sync.files.map((file) => `- ${JSON.stringify(file)}`).join("\n")}` };
+    if (job.acceptancePackage) opts.acceptanceStore!.requireFrozen(job.acceptancePackage.package_id, opts.prompt);
   }
   const deadline = Date.now() + opts.config.jobTimeoutMs;
   const maxAttempts = (opts.config.retries ?? 1) + 1;
@@ -668,6 +688,7 @@ async function runJob(job: Job, opts: StartJobOptions) {
         scope: job.scope,
         timeoutMs: opts.config.verifyTimeoutMs,
         onProgress: report,
+        acceptance: acceptanceGate(job, opts.acceptanceStore, "patch"),
       });
       if (job.sync?.unresolved.length) {
         job.evidence ??= {
@@ -847,7 +868,7 @@ async function runAttempt(job: Job, opts: StartJobOptions, timeoutMs: number): P
       state = "error";
       error = "job ended without running a turn";
     }
-    if (state === "done" && (job.verify_commands?.length || job.isolation?.mode === "worktree")) {
+    if (state === "done" && (job.verify_commands?.length || job.acceptancePackage || job.isolation?.mode === "worktree")) {
       verifyPending = true;
       job.state = "running";
       client.kill();
@@ -1078,7 +1099,9 @@ function latestLineageJob(requested: Job): Job {
     return time > 0 || (time === 0 && (candidate.reworkRound ?? 0) > (latest.reworkRound ?? 0)) ? candidate : latest;
   });
 }
-export function mergeJob(id: string, options: { cleanup?: boolean; discard?: boolean; timeoutMs?: number } = {}): Promise<MergeResult> {
+export function mergeJob(id: string, options: {
+  cleanup?: boolean; discard?: boolean; timeoutMs?: number; acceptanceStore?: AcceptanceStore;
+} = {}): Promise<MergeResult> {
   const attempt = mergeTail.then(async () => {
     const requested = getJob(id);
     if (!requested) throw new Error(`unknown job_id ${id}`);
@@ -1091,10 +1114,13 @@ export function mergeJob(id: string, options: { cleanup?: boolean; discard?: boo
       // Discard exists for work that failed: it needs neither a done job nor passing evidence.
       if (!options.discard && job.state !== "done") throw new Error(`latest job ${job.id} is ${job.state}, not done`);
       if (lineage.some((item) => !["done", "error", "timeout"].includes(item.state))) throw new Error("worktree has an active or pending job");
-      if (!options.discard && (job.evidence?.passed !== true || !job.verify_commands?.length)) throw new Error("merge requires passing server evidence and verify_commands");
+      if (!options.discard && (job.evidence?.passed !== true || (!job.verify_commands?.length && !job.acceptancePackage))) {
+        throw new Error(job.acceptancePackage ? "merge requires passing server evidence" : "merge requires passing server evidence and verify_commands");
+      }
       mergingWorktrees.add(path);
       result = await mergeIsolatedWork({ ...options, job_id: job.id, isolation: job.isolation,
-        cwd: job.isolationCwd!, verify_commands: job.verify_commands, setup_commands: job.setup_commands });
+        cwd: job.isolationCwd!, verify_commands: job.verify_commands, setup_commands: job.setup_commands,
+        acceptance: acceptanceGate(job, options.acceptanceStore, "merge") });
     } catch (error) {
       result.error = String(error instanceof Error ? error.message : error);
     } finally {

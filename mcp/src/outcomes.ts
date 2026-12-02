@@ -6,6 +6,7 @@ import type { Evidence } from "./evidence.ts";
 import type { MergeResult } from "./merge.ts";
 import type { Isolation, TargetSync } from "./isolation.ts";
 import { defaultStateDir, warnOnce } from "./store.ts";
+import type { AcceptancePackage } from "./acceptance.ts";
 
 interface OutcomeJob {
   id: string;
@@ -23,6 +24,7 @@ interface OutcomeJob {
   endedAt?: string;
   handoff?: { valid: boolean };
   evidence?: Evidence | null;
+  acceptancePackage?: AcceptancePackage;
   isolation?: Isolation;
   sync?: TargetSync;
 }
@@ -51,6 +53,7 @@ export function summarizeOutcome(job: OutcomeJob) {
     snapshot_error: !!evidence?.error,
     setup: !!evidence?.failed_setup.length,
     verify: !!evidence?.failed_commands.length,
+    acceptance: source?.acceptance?.passed === false,
     falsification: !!evidence?.unfalsified.length,
     tests_modified: !!evidence?.tests_modified.length,
     out_of_scope: !!evidence?.out_of_scope.length,
@@ -67,6 +70,7 @@ export function summarizeOutcome(job: OutcomeJob) {
     thread_id: job.threadId ?? null,
     ...(job.isolation ? { isolation: job.isolation.mode, branch: job.isolation.branch } : {}),
     ...(job.sync ? { sync: job.sync } : {}),
+    ...(job.acceptancePackage ? { acceptance_version: job.acceptancePackage.version } : {}),
     state: job.state,
     error: job.error ?? null,
     turns: job.turns,
@@ -96,6 +100,8 @@ export function appendMergeOutcome(job: OutcomeJob, merge: MergeResult, dir = de
     appendFileSync(join(dir, "outcomes.jsonl"), `${JSON.stringify({
       at: merge.at, job_id: job.id, kind: "merge", branch: job.isolation?.branch ?? null,
       target_branch: job.isolation?.target_branch ?? null, merge: outcome,
+      ...(job.acceptancePackage ? { acceptance_version: job.acceptancePackage.version } : {}),
+      ...(merge.status === "acceptance_failed" ? { caught_by: ["acceptance"] } : {}),
       evidence: evidence ? summarizeOutcome({ ...job, evidence }).evidence : null,
     })}\n`, { mode: 0o600 });
   } catch (error) { warnOnce(error); }

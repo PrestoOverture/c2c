@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { runChecks, type Evidence } from "./evidence.ts";
 import { commitIdentity, git, validateIsolation, type Isolation } from "./isolation.ts";
+import type { AcceptanceGate } from "./acceptance.ts";
 
 export interface MergeResult {
   job_id: string;
-  status: "merged" | "conflict" | "verification_failed" | "target_blocked" | "discarded" | "refused";
+  status: "merged" | "conflict" | "verification_failed" | "acceptance_failed" | "target_blocked" | "discarded" | "refused";
   at: string;
   commit?: string;
   files?: string[];
@@ -24,6 +25,7 @@ interface MergeOptions {
   discard?: boolean;
   setup_commands?: string[];
   verify_commands?: string[];
+  acceptance?: AcceptanceGate;
   timeoutMs?: number;
 }
 
@@ -68,8 +70,14 @@ export async function mergeIsolatedWork(opts: MergeOptions): Promise<MergeResult
       environment: "worktree", base_commit: target, passed: false, setup: [], commands: [],
       falsification: { ran: false, skipped_reason: "merge verification", setup: [], commands: [], unfalsified: [] },
     };
-    Object.assign(evidence, await runChecks(opts, join(tree, relative(isolation.worktree_path!, opts.cwd))));
+    const checks = opts.acceptance && !opts.verify_commands?.length ? { ...opts, setup_commands: undefined } : opts;
+    Object.assign(evidence, await runChecks(checks, join(tree, relative(isolation.worktree_path!, opts.cwd))));
     if (!evidence.passed) return { ...result, status: "verification_failed", evidence };
+    if (opts.acceptance) {
+      evidence.acceptance = await opts.acceptance({ repo: isolation.worktree_path!, base_commit: target, commit });
+      evidence.passed = evidence.acceptance.passed;
+      if (!evidence.passed) return { ...result, status: "acceptance_failed", evidence };
+    }
     result.evidence = evidence;
   } finally {
     // Remove even conflicted or setup-dirtied trees, including failed checkout hooks.

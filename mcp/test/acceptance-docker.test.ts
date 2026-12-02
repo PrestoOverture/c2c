@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,12 +15,15 @@ function fixture(script: string) {
   mkdirSync(cwd);
   mkdirSync(source_dir);
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
-  git("init", "-q");
+  const commit = (message: string) => {
+    git("add", ".");
+    git("-c", "user.name=Acceptance Test", "-c", "user.email=test@example.com", "commit", "-qm", message);
+  };
+  git("init", "-q", "-b", "main");
   writeFileSync(join(cwd, "tracked"), "base");
-  git("add", ".");
-  git("-c", "user.name=Acceptance Test", "-c", "user.email=test@example.com", "commit", "-qm", "base");
+  commit("base");
   writeFileSync(join(source_dir, "run.sh"), script);
-  return { root, metadata, git, input: { cwd, source_dir, image: "alpine" } };
+  return { root, metadata, git, commit, input: { cwd, source_dir, image: "alpine" } };
 }
 
 async function connect(f: ReturnType<typeof fixture>, env: Record<string, string> = {}) {
@@ -57,16 +60,29 @@ async function waitForStatus(
   throw new Error("timed out waiting for acceptance checks");
 }
 
+async function waitForJob(client: Client, job_id: string, check?: (status: any) => boolean) {
+  for (let i = 0; i < 600; i++) {
+    const status = await call(client, "codex_status", { job_id });
+    if (check?.(status) || ["done", "error", "timeout"].includes(status.state)) {
+      if (!check) expect(status.state).toBe("done");
+      return status;
+    }
+    await Bun.sleep(50);
+  }
+  throw new Error("timed out waiting for the acceptance job");
+}
+
 type Failure = "setup" | "create" | "run" | "missing" | "invalid";
 const dockerError = "image pull failed";
 const dockerStderr = "x".repeat(2100) + dockerError;
 const privateOutput = ["private command stdout", "private command stderr"];
 
-function dockerStub(f: ReturnType<typeof fixture>, script: string, failure?: Failure) {
+function dockerStub(f: ReturnType<typeof fixture>, script: string, failure?: Failure, runScript = false) {
   const bin = join(f.root, "docker-stub");
   const log = join(f.root, "argv.jsonl");
   const digest = createHash("sha256").update(script).digest("hex");
   writeFileSync(bin, `#!${process.execPath}
+import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 const argv = process.argv.slice(2);
 const failure = ${JSON.stringify(failure)};
@@ -83,6 +99,9 @@ if (failure === "create" && argv[0] === "rm") {
 }
 const mounts = argv.filter((_, index) => argv[index - 1] === "-v");
 if (argv[0] === "run") writeFileSync(${JSON.stringify(log + ".out")}, mounts.find((mount) => mount.endsWith(":/out")).slice(0, -5));
+if (argv[0] === "run" && ${runScript}) writeFileSync(${JSON.stringify(log + ".work")}, mounts.find((mount) => mount.endsWith(":/work")).slice(0, -6));
+if (argv[0] === "inspect") process.stdout.write("true");
+if (argv[0] === "stats") process.stdout.write("0.00%");
 if (argv[0] === "exec" && argv.includes("find")) process.stdout.write(${JSON.stringify(`./run.sh\0${digest}  ./run.sh\n`)});
 if (argv[0] === "exec" && argv.includes("first setup")) {
   process.stdout.write(${JSON.stringify(privateOutput[0])});
@@ -91,6 +110,14 @@ if (argv[0] === "exec" && argv.includes("first setup")) {
 }
 if (argv[0] === "exec" && argv.at(-1) === "/acceptance/run.sh") {
   const out = readFileSync(${JSON.stringify(log + ".out")}, "utf8");
+  if (${runScript}) {
+    const work = readFileSync(${JSON.stringify(log + ".work")}, "utf8");
+    if (existsSync(work + "/pause.txt")) await Bun.sleep(120_000);
+    const result = spawnSync("sh", [${JSON.stringify(join(f.input.source_dir, "run.sh"))}], {
+      cwd: work, env: { C2C_OUT: out }, stdio: "inherit",
+    });
+    process.exit(result.status ?? 1);
+  }
   process.stdout.write(${JSON.stringify(privateOutput[0])});
   process.stderr.write(${JSON.stringify(privateOutput[1])});
   if (failure !== "missing") {
@@ -311,6 +338,245 @@ for (const failure of ["create", "run", "missing", "invalid"] as const) {
     }
   }, 15_000);
 }
+
+const newTest = "private_new_check";
+const keepTest = "private_keep_check";
+const gatePackage = `#!/bin/sh
+set -eu
+exec > "$C2C_OUT/results.jsonl"
+outcome=fail
+if [ -f good.txt ] || [ -f overlap-marker ]; then outcome=pass; fi
+if [ -f good.txt ] && [ -f blocked-merge ]; then outcome=fail; fi
+if [ -f error.txt ]; then outcome=error; fi
+if [ -f infra.txt ]; then exit 1; fi
+if [ ! -f missing.txt ]; then
+  printf '{"test":"${newTest}","kind":"new","outcome":"%s"}\\n' "$outcome"
+fi
+outcome=pass
+if [ -f overlap-marker ] && [ ! -f good.txt ]; then outcome=error; fi
+printf '{"test":"${keepTest}","kind":"keep","outcome":"%s"}\\n' "$outcome"
+`;
+
+function gateEnv(f: ReturnType<typeof fixture>) {
+  return {
+    CODEX_BIN: process.execPath, CODEX_ARGS: join(import.meta.dir, "isolation-worker.ts"),
+    MOCK_PROMPT_FILE: join(f.root, "prompt.jsonl"), GOAL_SET_LOG: join(f.root, "goal.jsonl"),
+  };
+}
+
+function submitGate(f: ReturnType<typeof fixture>, package_id: string, name: string, extra = {}) {
+  return {
+    cwd: f.input.cwd, goal: `write:${name}`, constraints: [], success_conditions: ["worker writes the requested file"],
+    acceptance_package: package_id, ...extra,
+  };
+}
+
+const jsonLines = (path: string) => readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+
+test("MCP evidence gates frozen tests and keeps acceptance identifiers out of worker inputs", async () => {
+  const f = fixture(gatePackage);
+  const { bin, log } = dockerStub(f, gatePackage, undefined, true);
+  const env = gateEnv(f);
+  let client: Client | undefined;
+  try {
+    client = await connect(f, { ...env, C2C_DOCKER_BIN: bin });
+    const unknown = await client.callTool({ name: "codex_implement", arguments: submitGate(f, randomUUID(), "wrong") });
+    expect(unknown.isError).toBe(true);
+    expect(JSON.stringify(unknown.content)).toContain("unknown acceptance_package");
+    writeFileSync(join(f.input.cwd, "overlap-marker"), "");
+    f.commit("overlap");
+    const rejected = await call(client, "codex_acceptance_freeze", f.input);
+    expect((await done(client, rejected.package_id)).state).toBe("rejected");
+    const nonFrozen = await client.callTool({ name: "codex_implement", arguments: submitGate(f, rejected.package_id, "wrong") });
+    expect(nonFrozen.isError).toBe(true);
+    expect(JSON.stringify(nonFrozen.content)).toContain("acceptance_package must be frozen");
+    rmSync(join(f.input.cwd, "overlap-marker"));
+    f.commit("restore base contents");
+
+    const { package_id } = await call(client, "codex_acceptance_freeze", f.input);
+    const { state, volume } = await done(client, package_id);
+    expect(state).toBe("frozen");
+    for (const identifier of [package_id, volume, newTest, keepTest]) {
+      const leaked = await client.callTool({ name: "codex_implement", arguments: submitGate(f, package_id, "wrong", {
+        success_conditions: [identifier],
+      }) });
+      expect(leaked.isError).toBe(true);
+      expect(JSON.stringify(leaked.content)).toContain("private acceptance identifier");
+    }
+    expect(existsSync(env.MOCK_PROMPT_FILE)).toBe(false);
+    expect(existsSync(env.GOAL_SET_LOG)).toBe(false);
+
+    for (const [name, patch] of [
+      ["wrong", { failed: [newTest], errors: [], missing: [] }],
+      ["error", { failed: [], errors: [newTest], missing: [] }],
+      ["missing", { failed: [], errors: [], missing: [newTest] }],
+      ["infra", { failed: [], errors: [], missing: [newTest, keepTest], infra_error: "invalid results" }],
+      ["good", { failed: [], errors: [], missing: [] }],
+    ] as const) {
+      const passing = name === "good";
+      const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, name, {
+        isolation: "worktree",
+        ...(name === "wrong" ? { verify_commands: ["test -f wrong.txt && touch good.txt"] } : {}),
+      }));
+      const { evidence } = await waitForJob(client, job_id);
+      expect(evidence).toMatchObject({
+        passed: passing, acceptance: {
+          passed: passing, package_id, version: 1, digest_ok: true, patch,
+          resources: { patch: { setup_duration_ms: expect.any(Number), test_duration_ms: expect.any(Number), scratch_bytes: expect.any(Number) } },
+        },
+      });
+      expect(evidence.acceptance).not.toHaveProperty("overlap");
+      expect(evidence.acceptance).not.toHaveProperty("base_regressions");
+      const outcome = jsonLines(join(f.root, "jobs", "outcomes.jsonl")).find((row) => row.job_id === job_id);
+      expect(outcome.acceptance_version).toBe(1);
+      expect(outcome.caught_by.includes("acceptance")).toBe(!passing);
+      if (passing) {
+        const merged = await call(client, "codex_merge", { job_id });
+        expect(merged).toMatchObject({ status: "merged", evidence: { passed: true, acceptance: { passed: true } } });
+        expect(merged.evidence.acceptance).not.toHaveProperty("overlap");
+        expect(merged.evidence.acceptance).not.toHaveProperty("base_regressions");
+      }
+    }
+    const runs = () => dockerCalls(log).filter(([command]) => command === "run").length;
+    const before = runs();
+    const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, "wrong", { verify_commands: ["false"] }));
+    const { evidence } = await waitForJob(client, job_id);
+    expect(evidence.passed).toBe(false);
+    expect(evidence).not.toHaveProperty("acceptance");
+    expect(runs()).toBe(before);
+    const prompts = jsonLines(env.MOCK_PROMPT_FILE);
+    const objectives = jsonLines(env.GOAL_SET_LOG).map(({ objective }) => objective);
+    expect(prompts).toHaveLength(6);
+    expect(objectives).toHaveLength(6);
+    for (const value of [...prompts, ...objectives]) {
+      expect(typeof value).toBe("string");
+      for (const identifier of [package_id, volume, newTest, keepTest]) expect(value).not.toContain(identifier);
+    }
+  } finally {
+    await client?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("MCP merge gates the merged commit and rework inherits across restart and target sync", async () => {
+  const f = fixture(gatePackage);
+  const { bin } = dockerStub(f, gatePackage, undefined, true);
+  const env = gateEnv(f);
+  let client: Client | undefined;
+  try {
+    client = await connect(f, { ...env, C2C_DOCKER_BIN: bin });
+    const { package_id } = await call(client, "codex_acceptance_freeze", f.input);
+    const { state, volume } = await done(client, package_id);
+    expect(state).toBe("frozen");
+    const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, "good", {
+      isolation: "worktree", verify_commands: ["test -f good.txt && rm -f blocked-merge"],
+    }));
+    const initial = await waitForJob(client, job_id);
+    expect(initial.evidence.passed).toBe(true);
+    expect(initial.evidence.acceptance).not.toHaveProperty("overlap");
+    expect(initial.evidence.acceptance).not.toHaveProperty("base_regressions");
+    await client.close();
+    client = await connect(f, { ...env, C2C_DOCKER_BIN: bin });
+
+    writeFileSync(join(f.input.cwd, "overlap-marker"), "");
+    writeFileSync(join(f.input.cwd, "blocked-merge"), "");
+    f.commit("move target");
+    const moved = f.git("rev-parse", "HEAD").trim();
+    const result = await call(client, "codex_merge", { job_id });
+    expect(result).toMatchObject({
+      status: "acceptance_failed",
+      evidence: { passed: false, base_commit: moved, acceptance: {
+        package_id, version: 1, patch: { failed: [newTest] },
+        overlap: [newTest], base_regressions: [keepTest],
+        resources: { moved_base: { test_duration_ms: expect.any(Number) } },
+      } },
+    });
+    expect(f.git("rev-parse", "HEAD").trim()).toBe(moved);
+    expect(existsSync(join(f.input.cwd, "good.txt"))).toBe(false);
+    expect(jsonLines(join(f.root, "jobs", "outcomes.jsonl")).at(-1)).toMatchObject({
+      kind: "merge", job_id, acceptance_version: 1, caught_by: ["acceptance"],
+    });
+
+    rmSync(join(f.input.cwd, "blocked-merge"));
+    f.commit("restore compatibility");
+    const rejected = await client.callTool({ name: "codex_rework", arguments: { job_id, findings: [newTest], failed_conditions: [] } });
+    expect(rejected.isError).toBe(true);
+    expect(JSON.stringify(rejected.content)).toContain("private acceptance identifier");
+    const rework = await call(client, "codex_rework", { job_id, sync_target: true, findings: ["write:good"], failed_conditions: [] });
+    const { evidence, sync } = await waitForJob(client, rework.job_id);
+    expect(sync.status).toBe("clean");
+    expect(evidence).toMatchObject({ base_commit: sync.target_commit, passed: true, acceptance: {
+      package_id, version: 1, overlap: [newTest], base_regressions: [keepTest],
+    } });
+    const prompts = jsonLines(env.MOCK_PROMPT_FILE);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("Delta Contract");
+    for (const identifier of [package_id, volume, newTest, keepTest]) expect(prompts[1]).not.toContain(identifier);
+    expect(jsonLines(env.GOAL_SET_LOG).at(-1)).toEqual({ threadId: initial.thread_id, status: "active" });
+    expect(await call(client, "codex_merge", { job_id })).toMatchObject({
+      job_id: rework.job_id, status: "merged", evidence: { passed: true, acceptance: { overlap: [newTest], base_regressions: [keepTest] } },
+    });
+  } finally {
+    await client?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("MCP reports an active acceptance stall and cancels it by job id", async () => {
+  const f = fixture(gatePackage);
+  const { bin } = dockerStub(f, gatePackage, undefined, true);
+  let client: Client | undefined;
+  try {
+    client = await connect(f, {
+      ...gateEnv(f), C2C_DOCKER_BIN: bin, C2C_ACCEPTANCE_WATCH_MS: "50", C2C_ACCEPTANCE_STALL_MS: "250",
+    });
+    const { package_id } = await call(client, "codex_acceptance_freeze", f.input);
+    expect((await done(client, package_id)).state).toBe("frozen");
+    // In-place and without command verification, so the package alone holds the job open.
+    const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, "pause"));
+    const stalled = await waitForJob(client, job_id, (status) => status.acceptance?.step === "patch:test" && status.acceptance.stalled);
+    expect(stalled).toMatchObject({ state: "running", acceptance: { step: "patch:test", stalled: true } });
+    expect(await call(client, "codex_acceptance_cancel", { job_id })).toEqual({ job_id, state: "infra_error", error: "cancelled" });
+    const settled = await waitForJob(client, job_id);
+    expect(settled.evidence).toMatchObject({
+      passed: false, acceptance: { patch: { infra_error: "cancelled" }, resources: { patch: { test_duration_ms: expect.any(Number) } } },
+    });
+    expect(settled).not.toHaveProperty("acceptance");
+  } finally {
+    await client?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 35_000);
+
+test.skipIf(process.env.C2C_LIVE_DOCKER !== "1")("gates a wrong and a right patch with a frozen Alpine package", async () => {
+  const f = fixture(gatePackage);
+  const docker = process.env.C2C_DOCKER_BIN ?? "docker";
+  let client: Client | undefined;
+  let id: string | undefined;
+  try {
+    client = await connect(f, gateEnv(f));
+    const { package_id } = await call(client, "codex_acceptance_freeze", { ...f.input, network: "none" });
+    id = package_id;
+    expect((await done(client, package_id)).state).toBe("frozen");
+    rmSync(f.input.source_dir, { recursive: true });
+    for (const [name, passed] of [["wrong", false], ["good", true]] as const) {
+      const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, name, { isolation: "worktree" }));
+      const { evidence } = await waitForJob(client, job_id);
+      expect(evidence).toMatchObject({
+        passed, acceptance: {
+          package_id, version: 1, digest_ok: true, patch: { failed: passed ? [] : [newTest], errors: [], missing: [] },
+        },
+      });
+    }
+  } finally {
+    try {
+      await client?.close();
+      if (id) execFileSync(docker, ["volume", "rm", `c2c-acc-${id}-v1`], { stdio: "ignore" });
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+}, 90_000);
 
 test.skipIf(process.env.C2C_LIVE_DOCKER !== "1")("freezes a tiny Alpine package over MCP using live Docker", async () => {
   const f = fixture(`#!/bin/sh
