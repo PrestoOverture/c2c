@@ -1,7 +1,7 @@
 // A small app-server fixture that writes (and optionally commits) real files in
 // its process cwd. Record the RPC cwd too: both must select the isolated tree.
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 
@@ -56,7 +56,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           : leaveConflict || resolvePending || resolution ? { rounds: 0 } : existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { rounds: 0 };
         let branch: string | null = null;
         try { branch = git("branch", "--show-current"); } catch { /* non-git fixture */ }
-        if (!leaveConflict) writeFileSync(file, JSON.stringify({ ...previous,
+        if (prompt.includes("fixture:probe")) {
+          writeFileSync("code.js", readFileSync("code.js", "utf8").replaceAll('"base"', '"patch"'));
+          writeFileSync("extra.js", "export const extra = 1;\n");
+          writeFileSync("notes.md", "How to use the feature\n");
+          writeFileSync("comments.js", "/*\nA development note.\n*/\n\n");
+          mkdirSync("tests", { recursive: true });
+          writeFileSync("tests/example.js", "if (false) throw new Error();\n");
+        } else if (!leaveConflict) writeFileSync(file, JSON.stringify({ ...previous,
           ...(resolvePending ? { resolved: true } : {}),
           ...(resolveConflict ? { ...JSON.parse(git("show", `:3:sub dir/${file}`)), resolved: true } : {}),
           cwd: process.cwd(), threadCwd, branch, threadId, rounds: previous.rounds + 1 }));

@@ -309,7 +309,7 @@ export async function runAcceptance(
     onStall: (stalled: boolean) => void;
     populate?: (snapshot: string) => Promise<void>;
   },
-): Promise<RunTiming & { results?: Buffer; infra_error?: string; output_tail?: string; test_output_tail?: string }> {
+): Promise<RunTiming & { results?: Buffer; infra_error?: string; cleanup_failed?: boolean; output_tail?: string; test_output_tail?: string }> {
   const timing: RunTiming = { setup_duration_ms: 0, scratch_bytes: 0 };
   const name = `c2c-acc-run-${randomUUID()}`;
   let temp: string | undefined;
@@ -318,6 +318,7 @@ export async function runAcceptance(
   let watchdog: ReturnType<typeof watchRun> | undefined;
   let startAttempted = false;
   let removalFailed = false;
+  let cleanup_failed: boolean | undefined;
   let results: Buffer | undefined;
   let infra_error: string | undefined;
   let output_tail: string | undefined;
@@ -418,6 +419,7 @@ export async function runAcceptance(
       try {
         await action();
       } catch (error) {
+        cleanup_failed = true;
         if (!infra_error) {
           infra_error = "cleanup failed";
           if (error instanceof DockerCommandError) output_tail = error.output_tail;
@@ -441,6 +443,6 @@ export async function runAcceptance(
     if (temp) await cleanup(() => rm(temp!, { recursive: true, force: true }));
     if (snapshot) await cleanup(() => git(pkg.repo, ["worktree", "prune"]));
   }
-  if (signal.aborted) return { ...timing, infra_error: removalFailed ? "cleanup failed" : "cancelled", output_tail };
-  return { ...timing, results, infra_error, output_tail, test_output_tail };
+  if (signal.aborted) return { ...timing, infra_error: removalFailed ? "cleanup failed" : "cancelled", cleanup_failed, output_tail };
+  return { ...timing, results, infra_error, cleanup_failed, output_tail, test_output_tail };
 }
