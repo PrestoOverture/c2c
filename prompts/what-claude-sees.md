@@ -100,9 +100,10 @@ Start a Codex implementation job for a Goal Contract. Sets the contract as a Cod
 - `isolation` (optional) — Opt in to a persistent <C2C_STATE_DIR>/worktrees/<job_id> at HEAD, branch c2c/<job_id>, matching the cwd subdirectory. Defaults to in-place execution with no isolation metadata. Records target_branch (null for detached source); isolated dependencies supply the branch tip and target. Rework reuses the worktree; use codex_merge to integrate or discard.
 - `context_files` (optional) — Files or directories Codex should read before implementing.
 - `verify_commands` (optional) — Shell commands the server re-runs after Codex exits in a clean working-tree snapshot; each must exit 0. Read evidence first; review judges intent.
-- `setup_commands` (optional) — Shell commands run before verification and falsification in each snapshot, and before merged-tree verification (e.g. install dependencies); stop on first failure. With no verify_commands, nothing runs.
+- `setup_commands` (optional) — Shell commands run before verification and falsification in each snapshot, and before merged-tree verification (e.g. install dependencies). Run only with verify_commands and stop on first failure.
 - `test_paths` (optional) — Declared test files: git glob pathspecs relative to job cwd, including new tests. After verification passes, the server keeps only test changes and re-runs checks; commands that still pass appear in falsification.unfalsified. Rework inherits unless overridden; [] clears.
 - `scope` (optional) — Allowed production files: git glob pathspecs relative to job cwd. Changes outside scope and test_paths are flagged; added files matching neither are new_unclassified. Rework inherits unless overridden; [] clears.
+- `acceptance_package` (optional) — Frozen acceptance package id. The server runs the package in Docker after verification, including when verify_commands is omitted.
 - `depends_on` (optional) — Job id of a prior job that must succeed before this job starts.
 - `reasoning_effort` (optional) — Optional Codex reasoning effort; omitted uses the Codex default.
 
@@ -116,7 +117,7 @@ Read-only estimate made before starting a job. Measures the fully rendered Goal 
 - `cwd` (optional) — Working directory used to resolve relative context_files paths. Defaults to the project directory.
 - `context_files` (optional) — Files or directories included in the rendered prompt.
 - `verify_commands` (optional) — Shell commands the server re-runs after Codex exits in a clean working-tree snapshot; each must exit 0. Read evidence first; review judges intent.
-- `setup_commands` (optional) — Shell commands run before verification and falsification in each snapshot, and before merged-tree verification (e.g. install dependencies); stop on first failure. With no verify_commands, nothing runs.
+- `setup_commands` (optional) — Shell commands run before verification and falsification in each snapshot, and before merged-tree verification (e.g. install dependencies). Run only with verify_commands and stop on first failure.
 - `test_paths` (optional) — Declared test files: git glob pathspecs relative to job cwd, including new tests. After verification passes, the server keeps only test changes and re-runs checks; commands that still pass appear in falsification.unfalsified. Rework inherits unless overridden; [] clears.
 - `scope` (optional) — Allowed production files: git glob pathspecs relative to job cwd. Changes outside scope and test_paths are flagged; added files matching neither are new_unclassified. Rework inherits unless overridden; [] clears.
 
@@ -133,14 +134,15 @@ Resume the Codex thread from a previous implement job and hand it a Delta Contra
 - `cwd` (optional) — Working directory for Codex. In-place rework inherits the latest job's cwd on the thread when omitted, falling back to the project directory if no cwd was recorded. Isolated rework always reuses its isolation cwd.
 - `context_files` (optional) — Files or directories Codex should read before implementing.
 - `verify_commands` (optional) — Shell commands the server re-runs after Codex exits in a clean working-tree snapshot; each must exit 0. Read evidence first; review judges intent.
-- `setup_commands` (optional) — Shell commands run before verification and falsification in each snapshot, and before merged-tree verification (e.g. install dependencies); stop on first failure. With no verify_commands, nothing runs.
+- `setup_commands` (optional) — Shell commands run before verification and falsification in each snapshot, and before merged-tree verification (e.g. install dependencies). Run only with verify_commands and stop on first failure.
 - `test_paths` (optional) — Declared test files: git glob pathspecs relative to job cwd, including new tests. After verification passes, the server keeps only test changes and re-runs checks; commands that still pass appear in falsification.unfalsified. Rework inherits unless overridden; [] clears.
 - `scope` (optional) — Allowed production files: git glob pathspecs relative to job cwd. Changes outside scope and test_paths are flagged; added files matching neither are new_unclassified. Rework inherits unless overridden; [] clears.
+- `acceptance_package` (optional) — Frozen acceptance package id. Defaults to the package of the known parent job.
 - `reasoning_effort` (optional) — Optional Codex reasoning effort; omitted uses the Codex default.
 
 ### `codex_merge`
 
-Serially integrate the latest job on the requested worktree lineage. Requires done, no active/pending jobs on the worktree, and evidence.passed=true. Merges with --no-ff in a temporary worktree, re-runs setup + verify, then fast-forwards target_branch. Returns merged, conflict (files), verification_failed (evidence), target_blocked, or refused. For conflict or verification_failed, send a Delta Contract via codex_rework with sync_target:true to merge the target into the job and resolve there. Failures preserve target and job trees. cleanup defaults to true: remove job worktree and branch after merging; discard=true removes them without merging. Status/result expose the latest merge record; each attempt logs kind=merge. Cleanup/discard prevents further rework.
+Serially integrate the latest job on the requested worktree lineage. Requires done, no active/pending jobs on the worktree, and evidence.passed=true. Merges with --no-ff in a temporary worktree, re-runs setup, verification and any attached acceptance package, then fast-forwards target_branch. Returns merged, conflict (files), verification_failed (evidence), acceptance_failed (evidence), target_blocked, or refused. For conflict, verification_failed or acceptance_failed, send a Delta Contract via codex_rework with sync_target:true to merge the target into the job and resolve there. Failures preserve target and job trees. cleanup defaults to true: remove job worktree and branch after merging; discard=true removes them without merging. Status/result expose the latest merge record; each attempt logs kind=merge. Cleanup/discard prevents further rework.
 
 - `job_id` — Any job id in the isolated worktree lineage; resolves its latest job.
 - `cleanup` (optional) — Remove job worktree and branch after a successful merge.
@@ -171,13 +173,14 @@ Read package metadata, its current step, and the base-check report with per-run 
 
 ### `codex_acceptance_cancel`
 
-Stop the active run for a package on its owning server and record infra_error "cancelled".
+Stop the active acceptance run on its owning server and record infra_error "cancelled". Provide either package_id for a freeze or job_id for evidence or merge.
 
-- `package_id` — Package id returned by codex_acceptance_freeze.
+- `package_id` (optional) — Package id returned by codex_acceptance_freeze.
+- `job_id` (optional) — Job id of the active acceptance run. Merge uses the latest job in the worktree lineage.
 
 ### `codex_status`
 
-Status of a blocked, queued, running, or finished Codex job: dependency, state, queue position, thread id, parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note; absent for default jobs. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure.
+Status of a blocked, queued, running, or finished Codex job: dependency, state, queue position, thread id, parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. Active acceptance runs expose step and stalled. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note; absent for default jobs. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure.
 
 - `job_id` — Job id returned by codex_implement or codex_rework.
 

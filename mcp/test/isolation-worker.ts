@@ -1,7 +1,7 @@
 // A small app-server fixture that writes (and optionally commits) real files in
 // its process cwd. Record the RPC cwd too: both must select the isolated tree.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 
@@ -23,6 +23,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       send({ id, result: { thread: { id: threadId } } });
       break;
     case "thread/goal/set":
+      if (process.env.GOAL_SET_LOG) appendFileSync(process.env.GOAL_SET_LOG, JSON.stringify(params) + "\n");
       goal = { status: "active" };
       send({ id, result: { goal } });
       break;
@@ -31,6 +32,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       send({ id, result: { turn: { id: "turn" } } });
       send({ method: "turn/started", params: {} });
       const prompt = params.input[0].text as string;
+      if (process.env.MOCK_PROMPT_FILE) appendFileSync(process.env.MOCK_PROMPT_FILE, JSON.stringify(prompt) + "\n");
       const name = /write:([a-z]+)/.exec(prompt)?.[1] ?? "worker";
       // Delay the write so concurrent tests exercise overlapping worker runs.
       setTimeout(() => {

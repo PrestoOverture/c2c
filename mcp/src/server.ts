@@ -68,6 +68,7 @@ const objectiveBudgetDescription =
  * @returns Formatted job status summary object suitable for client consumption
  */
 async function jobSummary(job: Job, transcriptTail = 15) {
+  const acceptanceRun = acceptance?.jobStatus(job.id);
   return {
     job_id: job.id,
     kind: job.kind,
@@ -84,6 +85,11 @@ async function jobSummary(job: Job, transcriptTail = 15) {
     ended_at: job.endedAt ?? null,
     error: job.error ?? null,
     evidence: job.evidence ?? null,
+    ...(job.acceptancePackage ? {
+      acceptance_package: job.acceptancePackage.package_id,
+      acceptance_version: job.acceptancePackage.version,
+    } : {}),
+    ...(acceptanceRun ? { acceptance: acceptanceRun } : {}),
     ...(job.isolation ? { isolation: job.isolation } : {}),
     ...(job.merge ? { merge: job.merge } : {}),
     ...(job.sync ? { sync: job.sync } : {}),
@@ -139,10 +145,11 @@ const contextFiles = z.array(z.object({
 }));
 const verificationInputs = {
   verify_commands: z.array(z.string()).optional().describe("Shell commands the server re-runs after Codex exits in a clean working-tree snapshot; each must exit 0. Read evidence first; review judges intent."),
-  setup_commands: z.array(z.string()).optional().describe("Shell commands run before verification and falsification in each snapshot, and before merged-tree verification (e.g. install dependencies); stop on first failure. With no verify_commands, nothing runs."),
+  setup_commands: z.array(z.string()).optional().describe("Shell commands run before verification and falsification in each snapshot, and before merged-tree verification (e.g. install dependencies). Run only with verify_commands and stop on first failure."),
   test_paths: z.array(z.string()).optional().describe("Declared test files: git glob pathspecs relative to job cwd, including new tests. After verification passes, the server keeps only test changes and re-runs checks; commands that still pass appear in falsification.unfalsified. Rework inherits unless overridden; [] clears."),
   scope: z.array(z.string()).optional().describe("Allowed production files: git glob pathspecs relative to job cwd. Changes outside scope and test_paths are flagged; added files matching neither are new_unclassified. Rework inherits unless overridden; [] clears."),
 };
+const acceptancePackage = z.string().min(1).optional().describe("Frozen acceptance package id. The server runs the package in Docker after verification, including when verify_commands is omitted.");
 
 /**
  * Validates and resolves relative file paths in a context file list to absolute paths, verifying disk existence.
@@ -271,6 +278,7 @@ server.registerTool(
       isolation: z.enum(["worktree"]).optional().describe("Opt in to a persistent <C2C_STATE_DIR>/worktrees/<job_id> at HEAD, branch c2c/<job_id>, matching the cwd subdirectory. Defaults to in-place execution with no isolation metadata. Records target_branch (null for detached source); isolated dependencies supply the branch tip and target. Rework reuses the worktree; use codex_merge to integrate or discard."),
       context_files: contextFiles.optional().describe("Files or directories Codex should read before implementing."),
       ...verificationInputs,
+      acceptance_package: acceptancePackage,
       depends_on: z.string().min(1).optional().describe("Job id of a prior job that must succeed before this job starts."),
       reasoning_effort: reasoningEffort.optional().describe("Optional Codex reasoning effort; omitted uses the Codex default."),
     },
@@ -313,6 +321,8 @@ server.registerTool(
       test_paths: input.test_paths,
       scope: input.scope,
       dependsOn: input.depends_on,
+      acceptance_package: input.acceptance_package,
+      acceptanceStore: acceptance,
       config: jobConfig,
       reasoningEffort: input.reasoning_effort,
       onProgress: progressReporter(),
@@ -408,6 +418,7 @@ server.registerTool(
       cwd: z.string().optional().describe("Working directory for Codex. In-place rework inherits the latest job's cwd on the thread when omitted, falling back to the project directory if no cwd was recorded. Isolated rework always reuses its isolation cwd."),
       context_files: contextFiles.optional().describe("Files or directories Codex should read before implementing."),
       ...verificationInputs,
+      acceptance_package: acceptancePackage.describe("Frozen acceptance package id. Defaults to the package of the known parent job."),
       reasoning_effort: reasoningEffort.optional().describe("Optional Codex reasoning effort; omitted uses the Codex default."),
     },
   },
@@ -454,6 +465,8 @@ server.registerTool(
       setup_commands: setupCommands,
       test_paths: testPaths,
       scope,
+      acceptance_package: input.acceptance_package,
+      acceptanceStore: acceptance,
       config: jobConfig,
       reasoningEffort: input.reasoning_effort,
       onProgress: progressReporter(),
@@ -473,7 +486,7 @@ server.registerTool(
   "codex_merge",
   {
     title: "Merge or discard an isolated job",
-    description: "Serially integrate the latest job on the requested worktree lineage. Requires done, no active/pending jobs on the worktree, and evidence.passed=true. Merges with --no-ff in a temporary worktree, re-runs setup + verify, then fast-forwards target_branch. Returns merged, conflict (files), verification_failed (evidence), target_blocked, or refused. For conflict or verification_failed, send a Delta Contract via codex_rework with sync_target:true to merge the target into the job and resolve there. Failures preserve target and job trees. cleanup defaults to true: remove job worktree and branch after merging; discard=true removes them without merging. Status/result expose the latest merge record; each attempt logs kind=merge. Cleanup/discard prevents further rework.",
+    description: "Serially integrate the latest job on the requested worktree lineage. Requires done, no active/pending jobs on the worktree, and evidence.passed=true. Merges with --no-ff in a temporary worktree, re-runs setup, verification and any attached acceptance package, then fast-forwards target_branch. Returns merged, conflict (files), verification_failed (evidence), acceptance_failed (evidence), target_blocked, or refused. For conflict, verification_failed or acceptance_failed, send a Delta Contract via codex_rework with sync_target:true to merge the target into the job and resolve there. Failures preserve target and job trees. cleanup defaults to true: remove job worktree and branch after merging; discard=true removes them without merging. Status/result expose the latest merge record; each attempt logs kind=merge. Cleanup/discard prevents further rework.",
     inputSchema: {
       job_id: z.string().min(1).describe("Any job id in the isolated worktree lineage; resolves its latest job."),
       cleanup: z.boolean().default(true).describe("Remove job worktree and branch after a successful merge."),
@@ -482,7 +495,9 @@ server.registerTool(
   },
   async (input) => {
     try {
-      const merge = await mergeJob(input.job_id, { cleanup: input.cleanup, discard: input.discard, timeoutMs: config().verifyTimeoutMs });
+      const merge = await mergeJob(input.job_id, {
+        cleanup: input.cleanup, discard: input.discard, timeoutMs: config().verifyTimeoutMs, acceptanceStore: acceptance,
+      });
       return textResult(merge, merge.status === "refused");
     } catch (error) {
       return textResult({ error: String(error instanceof Error ? error.message : error) }, true);
@@ -554,15 +569,17 @@ server.registerTool(
   "codex_acceptance_cancel",
   {
     title: "Cancel an acceptance run",
-    description: 'Stop the active run for a package on its owning server and record infra_error "cancelled".',
+    description: 'Stop the active acceptance run on its owning server and record infra_error "cancelled". Provide either package_id for a freeze or job_id for evidence or merge.',
     inputSchema: {
-      package_id: z.string().min(1).describe("Package id returned by codex_acceptance_freeze."),
+      package_id: z.string().min(1).optional().describe("Package id returned by codex_acceptance_freeze."),
+      job_id: z.string().min(1).optional().describe("Job id of the active acceptance run. Merge uses the latest job in the worktree lineage."),
     },
   },
-  async ({ package_id }) => {
+  async ({ package_id, job_id }) => {
     if (!acceptance) return textResult({ error: "acceptance metadata unavailable" }, true);
+    if (!!package_id === !!job_id) return textResult({ error: "provide either package_id or job_id" }, true);
     try {
-      return textResult(await acceptance.cancel(package_id));
+      return textResult(job_id ? await acceptance.cancelJob(job_id) : await acceptance.cancel(package_id!));
     } catch (error) {
       return textResult({ error: error instanceof Error ? error.message : "acceptance cancellation failed" }, true);
     }
@@ -575,7 +592,7 @@ server.registerTool(
     title: "Check a Codex job",
     description:
       "Status of a blocked, queued, running, or finished Codex job: dependency, state, queue position, thread id, " +
-      "parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. " +
+      "parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. Active acceptance runs expose step and stalled. " +
       "Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note; absent for default jobs. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure.",
     inputSchema: {
       job_id: z.string().describe("Job id returned by codex_implement or codex_rework."),

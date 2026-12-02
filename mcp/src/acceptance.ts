@@ -29,6 +29,47 @@ interface RunReport extends RunTiming {
   output_tail?: string;
 }
 
+export interface AcceptancePackage {
+  package_id: string;
+  version: number;
+}
+
+interface GateTarget {
+  repo: string;
+  base_commit: string;
+  commit?: string;
+  populate?: (snapshot: string) => Promise<void>;
+}
+
+interface GateReport {
+  tests: TestResult[];
+  failed: string[];
+  errors: string[];
+  missing: string[];
+  infra_error?: string;
+}
+
+export interface AcceptanceEvidence extends AcceptancePackage {
+  passed: boolean;
+  digest_ok: boolean;
+  base: { commit: string; tests: TestResult[] } | null;
+  patch: GateReport;
+  resources: { patch?: RunTiming; moved_base?: RunTiming };
+  moved_base?: GateReport;
+  overlap?: string[];
+  base_regressions?: string[];
+}
+
+export type AcceptanceGate = (target?: GateTarget) => Promise<AcceptanceEvidence>;
+export type AcceptanceStore = ReturnType<typeof createAcceptanceStore>;
+
+export function acceptanceUnavailable(pkg: AcceptancePackage, infra_error: string): AcceptanceEvidence {
+  return {
+    ...pkg, passed: false, digest_ok: false, base: null,
+    patch: { tests: [], failed: [], errors: [], missing: [], infra_error }, resources: {},
+  };
+}
+
 interface TestProblem {
   test?: string;
   reason: "new_passes_on_base" | "new_error_on_base" | "keep_not_passing_on_base" | "unstable" |
@@ -162,6 +203,11 @@ export function createAcceptanceStore(
 ) {
   const records = new Map<string, AcceptanceRecord>();
   const active = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  const jobRuns = new Map<string, {
+    controller: AbortController;
+    done: Promise<AcceptanceEvidence>;
+    status: { step: string; stalled: boolean };
+  }>();
   const recordPath = (id: string) => join(dir, `${id}.json`);
   const packageId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
@@ -220,29 +266,33 @@ export function createAcceptanceStore(
     try { persist(record); } catch { finish(record, "infra_error", "metadata write failed"); }
   }
 
+  async function runPackage(
+    record: AcceptanceRecord,
+    options: Parameters<typeof runAcceptance>[3],
+    target = { repo: record.repo, base_commit: record.base_commit },
+  ) {
+    let digest_ok = false;
+    const { results, test_output_tail, infra_error, output_tail, ...timing } = await runAcceptance(
+      engine, { ...record, ...target, source_repo: record.repo },
+      (output) => (digest_ok = containerDigest(output) === record.digest), options,
+    );
+    const report: RunReport = { ...timing, infra_error, output_tail };
+    if (results) {
+      try { report.tests = parseResults(results); } catch { report.infra_error ??= "invalid results"; }
+    }
+    if (!report.tests) report.output_tail ??= test_output_tail;
+    return { report, timing, digest_ok };
+  }
+
   async function checkBase(record: AcceptanceRecord, signal: AbortSignal) {
     try {
       const { runs } = record.base_check;
       for (let run = 1; run <= 2; run++) {
-        const { results, test_output_tail, ...runReport } = await runAcceptance(
-          engine, record, (output) => containerDigest(output) === record.digest,
-          {
-            signal,
-            onStep: (step) => { record.step = `base_${run}:${step}`; },
-            onStall: (stalled) => { record.stalled = stalled; },
-          },
-        );
-        const report: RunReport = runReport;
-        if (results) {
-          try {
-            report.tests = parseResults(results);
-          } catch {
-            report.infra_error ??= "invalid results";
-            report.output_tail ??= test_output_tail;
-          }
-        } else {
-          report.output_tail ??= test_output_tail;
-        }
+        const { report } = await runPackage(record, {
+          signal,
+          onStep: (step) => { record.step = `base_${run}:${step}`; },
+          onStall: (stalled) => { record.stalled = stalled; },
+        });
         runs.push(report);
         if (signal.aborted) {
           finish(record, "infra_error", report.infra_error ?? "cancelled");
@@ -262,6 +312,8 @@ export function createAcceptanceStore(
       persistVerdict(record);
     }
   }
+
+  const status = (id: string) => records.get(id) ?? read(id);
 
   return {
     async freeze(input: FreezeInput) {
@@ -339,6 +391,77 @@ export function createAcceptanceStore(
       if (record.error !== "cancelled") throw new Error(record.error ?? "acceptance cancellation failed");
       return { package_id: id, state: record.state, error: record.error };
     },
-    status: (id: string) => records.get(id) ?? read(id),
+    status,
+    requireFrozen(id: string, ...workerText: (string | undefined)[]): AcceptancePackage {
+      const record = status(id);
+      if (!record) throw new Error("unknown acceptance_package");
+      if (record.state !== "frozen") throw new Error("acceptance_package must be frozen");
+      const identifiers = [record.package_id, record.volume, ...record.base_check.runs[0].tests!.map(({ test }) => test)];
+      if (workerText.some((text) => identifiers.some((identifier) => identifier && text?.includes(identifier)))) {
+        throw new Error("Codex contract contains a private acceptance identifier");
+      }
+      return { package_id: record.package_id, version: record.version };
+    },
+    runJob(jobId: string, pkg: AcceptancePackage, phase: "patch" | "merge", target?: GateTarget): Promise<AcceptanceEvidence> {
+      const record = status(pkg.package_id);
+      if (record?.state !== "frozen" || record.version !== pkg.version) {
+        return Promise.resolve(acceptanceUnavailable(pkg, "frozen package version unavailable"));
+      }
+      const frozen = record.base_check.runs[0].tests!.map(({ test, kind, outcome }) => ({ test, kind, outcome }));
+      const base = { commit: record.base_commit, tests: frozen };
+      if (!target) {
+        const evidence = acceptanceUnavailable(pkg, "acceptance requires a git snapshot");
+        return Promise.resolve({ ...evidence, base, patch: { ...evidence.patch, missing: frozen.map(({ test }) => test) } });
+      }
+      const controller = new AbortController();
+      const progress = { step: `${phase}:disk`, stalled: false };
+      const run = async (label: string, commit: string, populate?: GateTarget["populate"]) => {
+        const { report, timing, digest_ok } = await runPackage(record, {
+          signal: controller.signal,
+          onStep: (step) => { progress.step = `${label}:${step}`; },
+          onStall: (stalled) => { progress.stalled = stalled; },
+          populate,
+        }, { repo: target.repo, base_commit: commit });
+        const tests = report.tests ?? [];
+        const names = new Set(tests.map(({ test }) => test));
+        const result: GateReport = {
+          tests,
+          failed: tests.filter(({ outcome }) => outcome === "fail").map(({ test }) => test),
+          errors: tests.filter(({ outcome }) => outcome === "error").map(({ test }) => test),
+          missing: frozen.filter(({ test }) => !names.has(test)).map(({ test }) => test),
+          infra_error: report.infra_error,
+        };
+        return { result, timing, digest_ok };
+      };
+      const done = (async (): Promise<AcceptanceEvidence> => {
+        const patch = await run(phase, target.commit ?? target.base_commit, target.populate);
+        const { failed, errors, missing, infra_error } = patch.result;
+        const evidence: AcceptanceEvidence = {
+          ...pkg, base, patch: patch.result, digest_ok: patch.digest_ok, resources: { patch: patch.timing },
+          passed: !infra_error && !failed.length && !errors.length && !missing.length,
+        };
+        if (target.base_commit !== record.base_commit && !controller.signal.aborted) {
+          const moved = await run("base", target.base_commit);
+          const outcomes = new Map(moved.result.tests.map(({ test, outcome }) => [test, outcome]));
+          evidence.moved_base = moved.result;
+          evidence.resources.moved_base = moved.timing;
+          evidence.overlap = frozen.filter(({ test, kind }) => kind === "new" && outcomes.get(test) === "pass").map(({ test }) => test);
+          evidence.base_regressions = frozen.filter(({ test, kind }) => kind === "keep" && outcomes.get(test) !== "pass").map(({ test }) => test);
+        }
+        return evidence;
+      })().finally(() => { jobRuns.delete(jobId); });
+      jobRuns.set(jobId, { controller, done, status: progress });
+      return done;
+    },
+    jobStatus: (id: string) => jobRuns.get(id)?.status,
+    async cancelJob(id: string) {
+      const run = jobRuns.get(id);
+      if (!run) throw new Error("no active acceptance run for job_id on this server");
+      run.controller.abort();
+      const evidence = await run.done;
+      const error = (evidence.moved_base ?? evidence.patch).infra_error;
+      if (error !== "cancelled") throw new Error(error ?? "acceptance cancellation failed");
+      return { job_id: id, state: "infra_error", error };
+    },
   };
 }

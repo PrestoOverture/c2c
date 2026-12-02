@@ -4,6 +4,7 @@ import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import type { AcceptanceEvidence, AcceptanceGate } from "./acceptance.ts";
 
 export interface CommandEvidence {
   command: string;
@@ -36,6 +37,7 @@ export interface Evidence {
   commands: CommandEvidence[];
   changes?: ChangeEvidence;
   falsification: FalsificationEvidence;
+  acceptance?: AcceptanceEvidence;
   error?: string;
 }
 
@@ -49,6 +51,7 @@ interface EvidenceOptions {
   scope?: string[];
   timeoutMs?: number;
   onProgress?: (message: string) => void;
+  acceptance?: AcceptanceGate;
 }
 
 // Git arguments are always passed directly, never through a shell. Disabling
@@ -194,10 +197,11 @@ export async function runChecks(opts: EvidenceOptions, cwd: string, label = "") 
 
 /** Run caller-supplied checks, without consulting the worker's output or handoff. */
 export async function collectEvidence(input: EvidenceOptions): Promise<Evidence | null> {
-  if (!input.verify_commands?.length) return null;
+  if (!input.verify_commands?.length && !input.acceptance) return null;
   // A blank pathspec matches every file; it would silently classify the whole tree as tests.
   const patterns = (paths?: string[]) => paths?.filter((path) => path.trim() !== "");
-  const opts = { ...input, test_paths: patterns(input.test_paths), scope: patterns(input.scope) };
+  const opts = { ...input, setup_commands: input.verify_commands?.length ? input.setup_commands : undefined,
+    test_paths: patterns(input.test_paths), scope: patterns(input.scope) };
   let classificationError: string | undefined;
   const evidence: Evidence = {
     environment: "worktree", base_commit: null, passed: false, setup: [], commands: [],
@@ -228,15 +232,28 @@ export async function collectEvidence(input: EvidenceOptions): Promise<Evidence 
       try { evidence.changes = await collectChanges(repo, sourceCwd, evidence.base_commit, opts); } catch (error) {
         classificationError = error instanceof Error ? error.message : String(error);
       }
-      temp = await mkdtemp(join(tmpdir(), "c2c-evidence-"));
-      const worktree = join(temp, "snapshot");
-      worktrees.push(worktree);
-      await populateSnapshot(repo, sourceCwd, worktree, evidence.base_commit);
-      cwd = join(worktree, relative(repo, sourceCwd));
+      if (opts.verify_commands?.length) {
+        temp = await mkdtemp(join(tmpdir(), "c2c-evidence-"));
+        const worktree = join(temp, "snapshot");
+        worktrees.push(worktree);
+        await populateSnapshot(repo, sourceCwd, worktree, evidence.base_commit);
+        cwd = join(worktree, relative(repo, sourceCwd));
+      }
     }
     Object.assign(evidence, await runChecks(opts, cwd));
+    if (evidence.passed && opts.acceptance) {
+      const base = evidence.base_commit;
+      const sourceRepo = repo;
+      evidence.acceptance = await opts.acceptance(sourceRepo && base ? {
+        repo: sourceRepo,
+        base_commit: base,
+        populate: (snapshot) => populateSnapshot(sourceRepo, sourceCwd, snapshot, base),
+      } : undefined);
+      evidence.passed = evidence.acceptance.passed;
+    }
     const falsification = evidence.falsification;
     if (!evidence.passed) falsification.skipped_reason = "evidence failed";
+    else if (!opts.verify_commands?.length) falsification.skipped_reason = "no verify_commands";
     else if (!repo) falsification.skipped_reason = "non-git cwd (not a worktree)";
     else if (classificationError) falsification.skipped_reason = `change classification failed: ${classificationError}`;
     else if (!opts.test_paths?.length) falsification.skipped_reason = "no test_paths";

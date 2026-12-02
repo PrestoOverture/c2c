@@ -109,7 +109,7 @@ function renderVerification(c: Pick<GoalContract, "verify_commands" | "setup_com
       ...(c.setup_commands?.length ? ["Setup (run first, stop on failure):", ...c.setup_commands.map((x) => `- ${x}`)] : []),
       "Verification (each must exit 0):",
       ...c.verify_commands.map((x) => `- ${x}`),
-    ] : ["No verify_commands were supplied; server evidence is null and setup/verification do not run."]),
+    ] : ["No verify_commands were supplied. Setup and verification commands do not run. If no other checks are configured, server evidence is null."]),
     ...(c.test_paths !== undefined ? [
       `Declared test_paths (git glob pathspecs relative to the job cwd): ${JSON.stringify(c.test_paths)}`,
       "Test files are declared by test_paths; new tests belong under test_paths. After verification passes, the server reverts production changes to HEAD, keeps only test-file changes, and expects the checks to fail. Commands that still pass are flagged as unfalsified without changing evidence.passed.",
