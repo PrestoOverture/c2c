@@ -23,14 +23,27 @@ export interface ContainerRun extends PackageVolume {
 export interface ContainerEngine {
   fill(pkg: PackageVolume, sourceDir: string): Promise<void>;
   start(run: ContainerRun): Promise<void>;
-  exec(name: string, args: string[], opts?: { cwd?: string; capture?: boolean }): Promise<CommandResult>;
+  exec(name: string, args: string[], opts?: ExecOptions): Promise<CommandResult>;
   remove(name: string): Promise<void>;
+}
+
+interface ExecOptions {
+  cwd?: string;
+  capture?: boolean;
+  diagnostics?: boolean;
 }
 
 interface CommandResult {
   exit_code: number | null;
   duration_ms: number;
   stdout: Buffer;
+  output_tail?: string;
+}
+
+export class DockerCommandError extends Error {
+  constructor(readonly output_tail?: string) {
+    super("docker command failed");
+  }
 }
 
 export const CONTAINER_ENV = {
@@ -43,25 +56,38 @@ export const CONTAINER_ENV = {
 export class DockerEngine implements ContainerEngine {
   constructor(private readonly bin = process.env.C2C_DOCKER_BIN ?? "docker") {}
 
-  private command(args: string[], capture = false): Promise<CommandResult> {
+  private command(args: string[], { capture = false, diagnostics }: {
+    capture?: boolean;
+    diagnostics?: "stderr" | "combined";
+  } = {}): Promise<CommandResult> {
     return new Promise((resolve, reject) => {
       const started = Date.now();
-      const child = spawn(this.bin, args, { stdio: ["ignore", capture ? "pipe" : "ignore", "ignore"] });
+      const child = spawn(this.bin, args, {
+        stdio: ["ignore", capture || diagnostics === "combined" ? "pipe" : "ignore", diagnostics ? "pipe" : "ignore"],
+      });
       const stdout: Buffer[] = [];
-      child.stdout?.on("data", (data: Buffer) => stdout.push(data));
+      let tail = "";
+      const collectTail = (data: string) => { tail = (tail + data).slice(-2000); };
+      if (capture) child.stdout?.on("data", (data: Buffer) => stdout.push(data));
+      else if (diagnostics === "combined") child.stdout?.setEncoding("utf8").on("data", collectTail);
+      child.stderr?.setEncoding("utf8").on("data", collectTail);
       child.on("error", () => reject(new Error("docker invocation failed")));
-      child.on("close", (exit_code) => resolve({ exit_code, duration_ms: Date.now() - started, stdout: Buffer.concat(stdout) }));
+      child.on("close", (exit_code) => resolve({
+        exit_code, duration_ms: Date.now() - started, stdout: Buffer.concat(stdout), output_tail: tail || undefined,
+      }));
     });
   }
 
   private async require(args: string[]) {
-    if ((await this.command(args)).exit_code !== 0) throw new Error("docker command failed");
+    const result = await this.command(args, { diagnostics: "stderr" });
+    if (result.exit_code !== 0) throw new DockerCommandError(result.output_tail);
   }
 
   async fill({ image, volume }: PackageVolume, sourceDir: string) {
     const helper = `c2c-acc-fill-${randomUUID()}`;
     await this.require(["volume", "create", volume]);
     try {
+      let copied = false;
       try {
         await this.require([
           "container", "create", "--name", helper,
@@ -69,11 +95,14 @@ export class DockerEngine implements ContainerEngine {
           "--entrypoint", "sh", image,
         ]);
         await this.require(["cp", `${sourceDir}/.`, `${helper}:/dst`]);
+        copied = true;
       } finally {
-        await this.remove(helper);
+        // Preserve the create/copy error if the helper cannot be removed either.
+        if (copied) await this.remove(helper);
+        else await this.remove(helper).catch(() => undefined);
       }
     } catch (error) {
-      await this.command(["volume", "rm", volume]).catch(() => undefined);
+      await this.require(["volume", "rm", volume]).catch(() => undefined);
       throw error;
     }
   }
@@ -90,8 +119,10 @@ export class DockerEngine implements ContainerEngine {
     ]);
   }
 
-  exec(name: string, args: string[], { cwd, capture }: { cwd?: string; capture?: boolean } = {}) {
-    return this.command(["exec", ...(cwd ? ["-w", cwd] : []), name, ...args], capture);
+  exec(name: string, args: string[], { cwd, capture, diagnostics }: ExecOptions = {}) {
+    return this.command(["exec", ...(cwd ? ["-w", cwd] : []), name, ...args], {
+      capture, diagnostics: diagnostics ? "combined" : undefined,
+    });
   }
 
   remove(name: string) {
@@ -118,7 +149,7 @@ export async function runAcceptance(
   pkg: RunSpec,
   verifyDigest: (output: Buffer) => boolean,
   onStep: (step: string) => void,
-): Promise<RunTiming & { results?: Buffer; infra_error?: string }> {
+): Promise<RunTiming & { results?: Buffer; infra_error?: string; output_tail?: string; test_output_tail?: string }> {
   const timing: RunTiming = { setup_duration_ms: 0 };
   const name = `c2c-acc-run-${randomUUID()}`;
   let temp: string | undefined;
@@ -126,6 +157,8 @@ export async function runAcceptance(
   let startAttempted = false;
   let results: Buffer | undefined;
   let infra_error: string | undefined;
+  let output_tail: string | undefined;
+  let test_output_tail: string | undefined;
   let step = "snapshot";
   const advance = (next: string) => {
     step = next;
@@ -157,17 +190,21 @@ export async function runAcceptance(
 
     advance("setup");
     for (const command of pkg.setup_commands) {
-      const setup = await engine.exec(name, ["sh", "-c", command]);
+      const setup = await engine.exec(name, ["sh", "-c", command], { diagnostics: true });
       timing.setup_duration_ms += setup.duration_ms;
-      if (setup.exit_code !== 0) throw new Error("setup failed");
+      if (setup.exit_code !== 0) {
+        output_tail = setup.output_tail;
+        throw new Error("setup failed");
+      }
     }
 
     const resultPath = join(out, "results.jsonl");
     await rm(resultPath, { force: true });
     advance("test");
-    const test = await engine.exec(name, ["sh", "/acceptance/run.sh"]);
+    const test = await engine.exec(name, ["sh", "/acceptance/run.sh"], { diagnostics: true });
     timing.test_duration_ms = test.duration_ms;
     timing.exit_code = test.exit_code;
+    test_output_tail = test.output_tail;
     if (test.exit_code === null) throw new Error("test did not run");
 
     advance("results");
@@ -178,18 +215,25 @@ export async function runAcceptance(
     } finally {
       await file.close();
     }
-  } catch {
-    // Host and Docker errors can contain private paths or package output.
+  } catch (error) {
     infra_error = step === "digest" ? "package digest check failed" : `${step} failed`;
+    if (error instanceof DockerCommandError) output_tail = error.output_tail;
   } finally {
     advance("cleanup");
     const cleanup = async (action: () => Promise<unknown>) => {
-      try { await action(); } catch { infra_error ??= "cleanup failed"; }
+      try {
+        await action();
+      } catch (error) {
+        if (!infra_error) {
+          infra_error = "cleanup failed";
+          if (error instanceof DockerCommandError) output_tail = error.output_tail;
+        }
+      }
     };
     if (startAttempted) await cleanup(() => engine.remove(name));
     if (snapshot) await cleanup(() => removeSnapshot(pkg.repo, snapshot!));
     if (temp) await cleanup(() => rm(temp!, { recursive: true, force: true }));
     if (snapshot) await cleanup(() => git(pkg.repo, ["worktree", "prune"]));
   }
-  return { ...timing, results, infra_error };
+  return { ...timing, results, infra_error, output_tail, test_output_tail };
 }

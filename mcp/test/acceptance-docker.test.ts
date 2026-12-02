@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -51,31 +51,63 @@ async function done(client: Client, package_id: string) {
   throw new Error("timed out waiting for acceptance checks");
 }
 
-for (const setupFails of [false, true]) {
-  test(`Docker argv and cleanup when setup ${setupFails ? "fails" : "succeeds"}`, async () => {
-    const script = "# private script body\n";
-    const f = fixture(script);
-    const bin = join(f.root, "docker-stub");
-    const log = join(f.root, "argv.jsonl");
-    const digest = createHash("sha256").update(script).digest("hex");
-    writeFileSync(bin, `#!${process.execPath}
+type Failure = "setup" | "create" | "run" | "missing" | "invalid";
+const dockerError = "image pull failed";
+const dockerStderr = "x".repeat(2100) + dockerError;
+const privateOutput = ["private command stdout", "private command stderr"];
+
+function dockerStub(f: ReturnType<typeof fixture>, script: string, failure?: Failure) {
+  const bin = join(f.root, "docker-stub");
+  const log = join(f.root, "argv.jsonl");
+  const digest = createHash("sha256").update(script).digest("hex");
+  writeFileSync(bin, `#!${process.execPath}
 import { appendFileSync, writeFileSync } from "node:fs";
 const argv = process.argv.slice(2);
+const failure = ${JSON.stringify(failure)};
 appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + "\\n");
+if ((failure === "create" && argv[0] === "container") || (failure === "run" && argv[0] === "run")) {
+  process.stderr.write(${JSON.stringify(dockerStderr)});
+  process.exit(1);
+}
+if (failure === "create" && argv[0] === "rm") {
+  process.stderr.write("helper does not exist");
+  process.exit(1);
+}
 const mounts = argv.filter((_, index) => argv[index - 1] === "-v");
 if (argv[0] === "run") writeFileSync(${JSON.stringify(log + ".out")}, mounts.at(-1).slice(0, -5));
 if (argv[0] === "exec" && argv.includes("find")) process.stdout.write(${JSON.stringify(`./run.sh\0${digest}  ./run.sh\n`)});
 if (argv[0] === "exec" && argv.includes("first setup")) {
-  process.stderr.write("private command output");
-  if (${setupFails}) process.exit(4);
+  process.stdout.write(${JSON.stringify(privateOutput[0])});
+  process.stderr.write(${JSON.stringify(privateOutput[1])});
+  if (failure === "setup") process.exit(4);
 }
 if (argv[0] === "exec" && argv.at(-1) === "/acceptance/run.sh") {
   const { readFileSync } = await import("node:fs");
   const out = readFileSync(${JSON.stringify(log + ".out")}, "utf8");
-  writeFileSync(out + "/results.jsonl", '{"test":"feature","kind":"new","outcome":"fail"}\\n');
+  process.stdout.write(${JSON.stringify(privateOutput[0])});
+  process.stderr.write(${JSON.stringify(privateOutput[1])});
+  if (failure !== "missing") {
+    writeFileSync(out + "/results.jsonl", failure === "invalid" ? "not JSON" : '{"test":"feature","kind":"new","outcome":"fail"}\\n');
+  }
   process.exit(19);
 }
 `, { mode: 0o700 });
+  return { bin, log };
+}
+
+function expectNoDiagnosticsOnDisk(dir: string, ...output: string[]) {
+  for (const file of readdirSync(dir)) {
+    const stored = readFileSync(join(dir, file), "utf8");
+    expect(stored).not.toContain('"output_tail"');
+    for (const fragment of output) expect(stored).not.toContain(fragment);
+  }
+}
+
+for (const setupFails of [false, true]) {
+  test(`Docker argv and cleanup when setup ${setupFails ? "fails" : "succeeds"}`, async () => {
+    const script = "# private script body\n";
+    const f = fixture(script);
+    const { bin, log } = dockerStub(f, script, setupFails ? "setup" : undefined);
     const before = f.git("worktree", "list", "--porcelain");
     let client: Client | undefined;
     try {
@@ -87,7 +119,15 @@ if (argv[0] === "exec" && argv.at(-1) === "/acceptance/run.sh") {
       expect(existsSync(f.input.source_dir)).toBe(true);
       const status = await done(client, id);
       expect(status.state).toBe(setupFails ? "infra_error" : "frozen");
-      expect(JSON.stringify(status)).not.toContain("private command output");
+      for (const report of status.base_check.runs) {
+        if (setupFails) {
+          expect(report.infra_error).toBe("setup failed");
+          for (const fragment of privateOutput) expect(report.output_tail).toContain(fragment);
+        } else {
+          expect(report.output_tail).toBeUndefined();
+        }
+      }
+      expectNoDiagnosticsOnDisk(f.metadata, ...privateOutput);
       const volume = `c2c-acc-${id}-v1`;
       expect(status.volume).toBe(volume);
       const calls: string[][] = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
@@ -127,6 +167,37 @@ if (argv[0] === "exec" && argv.at(-1) === "/acceptance/run.sh") {
         expect(existsSync(out)).toBe(false);
       }
       expect(f.git("worktree", "list", "--porcelain")).toBe(before);
+    } finally {
+      await client?.close();
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+}
+
+for (const failure of ["create", "run", "missing", "invalid"] as const) {
+  test(`reports transient diagnostic tails for ${failure} failures`, async () => {
+    const script = "# private script body\n";
+    const f = fixture(script);
+    const { bin } = dockerStub(f, script, failure);
+    let client: Client | undefined;
+    try {
+      client = await connect(f, { C2C_DOCKER_BIN: bin });
+      const { package_id } = await call(client, "codex_acceptance_freeze", f.input);
+      const status = await done(client, package_id);
+      expect(status.state).toBe("infra_error");
+      if (failure === "create") {
+        expect(status.output_tail).toBe(dockerStderr.slice(-2000));
+      } else {
+        expect(status.base_check.runs).toHaveLength(2);
+        for (const report of status.base_check.runs) {
+          if (failure === "run") {
+            expect(report.output_tail).toBe(dockerStderr.slice(-2000));
+          } else {
+            for (const fragment of privateOutput) expect(report.output_tail).toContain(fragment);
+          }
+        }
+      }
+      expectNoDiagnosticsOnDisk(f.metadata, dockerError, ...privateOutput);
     } finally {
       await client?.close();
       rmSync(f.root, { recursive: true, force: true });

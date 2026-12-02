@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { constants, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { git } from "./evidence.ts";
-import { DockerEngine, runAcceptance, type AcceptanceNetwork, type ContainerEngine, type RunTiming } from "./runner.ts";
+import { DockerCommandError, DockerEngine, runAcceptance, type AcceptanceNetwork, type ContainerEngine, type RunTiming } from "./runner.ts";
 
 interface FreezeInput {
   cwd: string;
@@ -26,6 +26,7 @@ interface TestResult {
 interface RunReport extends RunTiming {
   tests?: TestResult[];
   infra_error?: string;
+  output_tail?: string;
 }
 
 interface TestProblem {
@@ -37,6 +38,7 @@ interface TestProblem {
 interface AcceptanceRecord {
   package_id: string;
   version: number;
+  owner_pid: number;
   repo: string;
   cwd: string;
   base_commit: string;
@@ -49,6 +51,7 @@ interface AcceptanceRecord {
   step: string;
   base_check: { runs: RunReport[]; problems: TestProblem[] };
   error?: string;
+  output_tail?: string;
 }
 
 type FileDigest = { path: Buffer; sha256: string };
@@ -156,21 +159,30 @@ export function createAcceptanceStore(
   dir = process.env.C2C_ACCEPTANCE_DIR ?? join(homedir(), ".claude2codex", "acceptance"),
   engine: ContainerEngine = new DockerEngine(),
 ) {
-  const target = join(dir, "packages.json");
-  let loaded: AcceptanceRecord[] = [];
-  try {
-    loaded = JSON.parse(readFileSync(target, "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  const records = new Map(loaded.map((record) => [record.package_id, record]));
+  const records = new Map<string, AcceptanceRecord>();
+  const recordPath = (id: string) => join(dir, `${id}.json`);
+  const packageId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
-  function persist() {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const temp = join(dir, `.packages-${randomUUID()}.tmp`);
+  function read(id: string): AcceptanceRecord | undefined {
+    if (!packageId.test(id)) return;
     try {
-      writeFileSync(temp, JSON.stringify([...records.values()]), { mode: 0o600 });
-      renameSync(temp, target);
+      const record = JSON.parse(readFileSync(recordPath(id), "utf8")) as AcceptanceRecord;
+      if (record?.package_id === id) return record;
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  function persist(record: AcceptanceRecord) {
+    const { output_tail, base_check, ...metadata } = record;
+    const runs = base_check.runs.map(({ output_tail, tests, ...timing }) => ({
+      ...timing, tests: tests?.map(({ test, kind, outcome }) => ({ test, kind, outcome })),
+    }));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const temp = join(dir, `.${record.package_id}-${randomUUID()}.tmp`);
+    try {
+      writeFileSync(temp, JSON.stringify({ ...metadata, base_check: { ...base_check, runs } }), { mode: 0o600 });
+      renameSync(temp, recordPath(record.package_id));
     } finally {
       rmSync(temp, { force: true });
     }
@@ -179,27 +191,60 @@ export function createAcceptanceStore(
   function finish(record: AcceptanceRecord, state: AcceptanceRecord["state"], error?: string) {
     Object.assign(record, { state, step: "done", error });
   }
-  const interrupted = loaded.filter((record) => record.state === "checking");
-  for (const record of interrupted) finish(record, "infra_error", "interrupted");
-  if (interrupted.length) persist();
+
+  function recoverInterrupted() {
+    let files: string[];
+    try {
+      files = readdirSync(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const id = file.slice(0, -5);
+      const record = read(id);
+      if (record?.state !== "checking" || !Number.isSafeInteger(record.owner_pid) || record.owner_pid <= 0) continue;
+      try {
+        process.kill(record.owner_pid, 0);
+        continue;
+      } catch (error) {
+        // EPERM also indicates a live process.
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue;
+      }
+      // The owner may have saved its verdict and exited since the first read.
+      const latest = read(id);
+      if (latest?.state !== "checking" || latest.owner_pid !== record.owner_pid) continue;
+      finish(latest, "infra_error", "interrupted");
+      persist(latest);
+    }
+  }
+  recoverInterrupted();
 
   function persistVerdict(record: AcceptanceRecord) {
-    try { persist(); } catch { finish(record, "infra_error", "metadata write failed"); }
+    try { persist(record); } catch { finish(record, "infra_error", "metadata write failed"); }
   }
 
   async function checkBase(record: AcceptanceRecord) {
     try {
       const { runs } = record.base_check;
       for (let run = 1; run <= 2; run++) {
-        const { results, ...report } = await runAcceptance(
+        const { results, test_output_tail, ...runReport } = await runAcceptance(
           engine, record, (output) => containerDigest(output) === record.digest,
           (step) => { record.step = `base_${run}:${step}`; },
         );
-        const parsed: RunReport = report;
+        const report: RunReport = runReport;
         if (results) {
-          try { parsed.tests = parseResults(results); } catch { parsed.infra_error ??= "invalid results"; }
+          try {
+            report.tests = parseResults(results);
+          } catch {
+            report.infra_error ??= "invalid results";
+            report.output_tail ??= test_output_tail;
+          }
+        } else {
+          report.output_tail ??= test_output_tail;
         }
-        runs.push(parsed);
+        runs.push(report);
       }
       const [first, second] = runs;
       if (first.infra_error || second.infra_error || !first.tests || !second.tests) {
@@ -256,13 +301,13 @@ export function createAcceptanceStore(
       const package_id = randomUUID();
       const accepted = { package_id, version: 1, state: "checking" as const };
       const record: AcceptanceRecord = {
-        ...accepted, repo, cwd, base_commit, image: input.image, digest,
+        ...accepted, owner_pid: process.pid, repo, cwd, base_commit, image: input.image, digest,
         setup_commands: input.setup_commands ?? [], network: input.network ?? "bridge",
         volume: `c2c-acc-${package_id}-v1`, step: "copy", base_check: { runs: [], problems: [] },
       };
       records.set(package_id, record);
       try {
-        persist();
+        persist(record);
       } catch {
         records.delete(package_id);
         throw new Error("acceptance metadata write failed");
@@ -270,12 +315,13 @@ export function createAcceptanceStore(
       try {
         await engine.fill(record, sourceDir);
         setImmediate(() => { void checkBase(record); });
-      } catch {
+      } catch (error) {
         finish(record, "infra_error", "package copy failed");
+        if (error instanceof DockerCommandError) record.output_tail = error.output_tail;
         persistVerdict(record);
       }
       return accepted;
     },
-    status: (id: string) => records.get(id),
+    status: (id: string) => records.get(id) ?? read(id),
   };
 }

@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAcceptanceStore } from "../src/acceptance.ts";
@@ -119,7 +119,7 @@ test("freezes two base failures and passing keep tests, persisting only metadata
   }
   expect(f.engine.seen[0].snapshot).not.toBe(f.engine.seen[1].snapshot);
   expect(f.engine.runs.size).toBe(0);
-  const stored = readFileSync(join(f.metadata, "packages.json"), "utf8");
+  const stored = readFileSync(join(f.metadata, `${started.package_id}.json`), "utf8");
   for (const secret of [f.input.source_dir, "run.sh", "private package", privateContents, script.trim()]) {
     expect(stored).not.toContain(secret);
   }
@@ -195,19 +195,64 @@ test("reports a second-run digest mismatch as infra_error", async () => {
   expect(result.base_check.runs[1].test_duration_ms).toBeUndefined();
 });
 
-test("marks the persisted checking record interrupted at startup", async () => {
+test("independent stores share records and leave a live owner's check alone", async () => {
   const f = fixture();
   let release!: () => void;
   const wait = new Promise<void>((resolve) => { release = resolve; });
   f.engine.beforeStart = () => wait;
   const { package_id } = await f.store.freeze(f.input);
+  let other: Store | undefined;
+  let secondId: string | undefined;
   try {
-    const restarted = createAcceptanceStore(f.metadata, f.engine);
-    expect(restarted.status(package_id)).toMatchObject({ state: "infra_error", error: "interrupted" });
-    const [persisted] = JSON.parse(readFileSync(join(f.metadata, "packages.json"), "utf8"));
-    expect(persisted).toMatchObject({ state: "infra_error", error: "interrupted" });
+    const fromChild = execFileSync(process.execPath, ["-e", `
+      import { createAcceptanceStore } from ${JSON.stringify(import.meta.resolve("../src/acceptance.ts"))};
+      const [dir, id] = process.argv.slice(-2);
+      console.log(JSON.stringify(createAcceptanceStore(dir).status(id)));
+    `, f.metadata, package_id], { encoding: "utf8" });
+    expect(JSON.parse(fromChild)).toMatchObject({ state: "checking", owner_pid: process.pid });
+
+    other = createAcceptanceStore(f.metadata, new FakeEngine());
+    expect(other.status(package_id)?.state).toBe("checking");
+    secondId = (await other.freeze(f.input)).package_id;
+    expect((await done(other, secondId)).state).toBe("frozen");
+    expect(f.store.status(secondId)?.state).toBe("frozen");
   } finally {
     release();
     await done(f.store, package_id);
   }
+  expect(other.status(package_id)?.state).toBe("frozen");
+  expect(readdirSync(f.metadata).sort()).toEqual([`${package_id}.json`, `${secondId}.json`].sort());
+  const reopened = createAcceptanceStore(f.metadata, f.engine);
+  expect(reopened.status(package_id)?.state).toBe("frozen");
+  expect(reopened.status(secondId)?.state).toBe("frozen");
+});
+
+test("marks a persisted checking record with a dead owner interrupted at startup", async () => {
+  const f = fixture();
+  const { package_id } = await f.store.freeze(f.input);
+  await done(f.store, package_id);
+  const deadPid = Number(execFileSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" }));
+  expect(() => process.kill(deadPid, 0)).toThrow();
+  const path = join(f.metadata, `${package_id}.json`);
+  const record = JSON.parse(readFileSync(path, "utf8"));
+  writeFileSync(path, JSON.stringify({ ...record, owner_pid: deadPid, state: "checking", step: "copy" }));
+  const restarted = createAcceptanceStore(f.metadata, f.engine);
+  expect(restarted.status(package_id)).toMatchObject({ state: "infra_error", error: "interrupted" });
+  expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ state: "infra_error", error: "interrupted" });
+});
+
+test("test details remain in status memory and stay out of every metadata file", async () => {
+  const detail = "private expected value from hidden test";
+  const output = JSON.stringify({ test: "feature", kind: "new", outcome: "fail", detail });
+  const f = fixture(new FakeEngine([output, output]));
+  const { package_id } = await f.store.freeze(f.input);
+  const record = await done(f.store, package_id);
+  expect(record.base_check.runs[0].tests).toEqual([{ test: "feature", kind: "new", outcome: "fail", detail }]);
+  for (const file of readdirSync(f.metadata)) {
+    const stored = readFileSync(join(f.metadata, file), "utf8");
+    expect(stored).not.toContain(detail);
+    expect(stored).not.toContain('"detail"');
+  }
+  const reopened = createAcceptanceStore(f.metadata, f.engine).status(package_id);
+  expect(reopened?.base_check.runs[0].tests).toEqual([{ test: "feature", kind: "new", outcome: "fail" }]);
 });
