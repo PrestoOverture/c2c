@@ -16,6 +16,7 @@ import { startJob, getJob, listJobs, getQueuePosition, mergeJob, type Job, type 
 import { readCodexConfig } from "./config.ts";
 import { scopeOverlap } from "./scope-overlap.ts";
 import { createAcceptanceStore } from "./acceptance.ts";
+import { DockerEngine } from "./runner.ts";
 
 /**
  * Reads an integer configuration value from environment variables, falling back to a default value if missing or invalid.
@@ -503,14 +504,16 @@ server.registerTool(
 );
 
 const acceptance = (() => {
-  try { return createAcceptanceStore(); } catch { return undefined; }
+  const engine = new DockerEngine();
+  void engine.removeOrphans().catch(() => undefined);
+  try { return createAcceptanceStore(undefined, engine); } catch { return undefined; }
 })();
 
 server.registerTool(
   "codex_acceptance_freeze",
   {
     title: "Freeze an acceptance package",
-    description: "Validate a staged package, copy it into a Docker volume, and start two background checks against the base commit. Poll codex_acceptance_status for the verdict.",
+    description: "Validate a staged package, copy it into a Docker volume, and start two background checks against the base commit. Poll codex_acceptance_status for the verdict. Operators can set C2C_ACCEPTANCE_CACHE_MOUNTS to comma-separated host:container pairs for read-only dependency download caches.",
     inputSchema: {
       cwd: z.string().min(1).describe("Working directory in the repository under test."),
       source_dir: z.string().min(1).describe("Absolute staging directory outside the repository. It must contain a regular run.sh and have no symlinks."),
@@ -534,7 +537,7 @@ server.registerTool(
   "codex_acceptance_status",
   {
     title: "Check an acceptance package",
-    description: "Read package metadata, its current step, and the base-check report for checking, frozen, rejected, or infra_error.",
+    description: "Read package metadata, its current step, and the base-check report with per-run setup and test durations and scratch bytes. A stalled run reports stalled: true and continues running.",
     inputSchema: {
       package_id: z.string().min(1).describe("Package id returned by codex_acceptance_freeze."),
     },
@@ -544,6 +547,25 @@ server.registerTool(
     if (!acceptance) return textResult({ error: "acceptance metadata unavailable" }, true);
     const record = acceptance.status(package_id);
     return record ? textResult(record) : textResult({ error: "unknown package_id" }, true);
+  },
+);
+
+server.registerTool(
+  "codex_acceptance_cancel",
+  {
+    title: "Cancel an acceptance run",
+    description: 'Stop the active run for a package on its owning server and record infra_error "cancelled".',
+    inputSchema: {
+      package_id: z.string().min(1).describe("Package id returned by codex_acceptance_freeze."),
+    },
+  },
+  async ({ package_id }) => {
+    if (!acceptance) return textResult({ error: "acceptance metadata unavailable" }, true);
+    try {
+      return textResult(await acceptance.cancel(package_id));
+    } catch (error) {
+      return textResult({ error: error instanceof Error ? error.message : "acceptance cancellation failed" }, true);
+    }
   },
 );
 

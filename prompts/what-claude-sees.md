@@ -8,7 +8,7 @@ Everything the c2c MCP server puts in front of Claude Code, verbatim. Read this 
 |---|---|---|
 | [Server instructions](#1-server-instructions) | Automatically, injected into the system prompt on connect | 926 chars |
 | [`c2c-workflow` Prompt](#2-the-c2c-workflow-prompt) | Only when the user runs `/mcp__<server>__c2c-workflow` | 3903 chars |
-| [Tool descriptions](#3-tool-descriptions) | Automatically, as tool definitions | 9 tools |
+| [Tool descriptions](#3-tool-descriptions) | Automatically, as tool definitions | 10 tools |
 
 ## 1. Server instructions
 
@@ -154,7 +154,7 @@ Read-only view of the Codex CLI model, default reasoning effort, version, and cu
 
 ### `codex_acceptance_freeze`
 
-Validate a staged package, copy it into a Docker volume, and start two background checks against the base commit. Poll codex_acceptance_status for the verdict.
+Validate a staged package, copy it into a Docker volume, and start two background checks against the base commit. Poll codex_acceptance_status for the verdict. Operators can set C2C_ACCEPTANCE_CACHE_MOUNTS to comma-separated host:container pairs for read-only dependency download caches.
 
 - `cwd` — Working directory in the repository under test.
 - `source_dir` — Absolute staging directory outside the repository. It must contain a regular run.sh and have no symlinks.
@@ -165,7 +165,13 @@ Validate a staged package, copy it into a Docker volume, and start two backgroun
 
 ### `codex_acceptance_status`
 
-Read package metadata, its current step, and the base-check report for checking, frozen, rejected, or infra_error.
+Read package metadata, its current step, and the base-check report with per-run setup and test durations and scratch bytes. A stalled run reports stalled: true and continues running.
+
+- `package_id` — Package id returned by codex_acceptance_freeze.
+
+### `codex_acceptance_cancel`
+
+Stop the active run for a package on its owning server and record infra_error "cancelled".
 
 - `package_id` — Package id returned by codex_acceptance_freeze.
 

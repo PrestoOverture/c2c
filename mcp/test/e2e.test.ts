@@ -60,6 +60,7 @@ test("implement → goal loop → handoff, then rework resumes the thread", asyn
   try {
     const tools = await client.listTools();
     expect(tools.tools.map((t) => t.name).sort()).toEqual([
+      "codex_acceptance_cancel",
       "codex_acceptance_freeze",
       "codex_acceptance_status",
       "codex_config",
