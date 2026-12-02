@@ -93,6 +93,15 @@ export function appendOutcome(job: OutcomeJob, dir = defaultStateDir()): void {
   }
 }
 
+export function appendRevisionOutcome(pkg: AcceptancePackage, reason: string, job?: OutcomeJob, dir = defaultStateDir()): void {
+  try {
+    appendFileSync(join(dir, "outcomes.jsonl"), `${JSON.stringify({
+      ...(job ? summarizeOutcome(job) : {}),
+      at: new Date().toISOString(), kind: "acceptance_revision", ...pkg, reason,
+    })}\n`, { mode: 0o600 });
+  } catch (error) { warnOnce(error); }
+}
+
 /** Every merge attempt has its own outcome, without verification output tails. */
 export function appendMergeOutcome(job: OutcomeJob, merge: MergeResult, dir = defaultStateDir()): void {
   const { evidence, ...outcome } = merge;

@@ -40,6 +40,10 @@ class FakeEngine implements ContainerEngine {
     this.checksums = Buffer.from(`./run.sh\0${entry}  ./run.sh\n./${privateFile}\0\\${fixture}  ./${escaped}\n`);
   }
 
+  async clearVolume() {
+    this.checksums = Buffer.alloc(0);
+  }
+
   async start(run: ContainerRun) {
     this.seen.push(run);
     await this.beforeStart?.();

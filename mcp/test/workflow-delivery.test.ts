@@ -46,6 +46,11 @@ test("server instructions are sent on connect, stay short, and point at the work
   expect(instructions!.length).toBeLessThanOrEqual(1000);
   expect(instructions).toContain("c2c-workflow");
   expect(instructions).toContain("Codex");
+  expect(instructions).toContain("codex_acceptance_freeze");
+  expect(instructions).toContain("acceptance_package");
+  expect(instructions).toContain("codex_acceptance_revise");
+  expect(instructions).toContain("evidence.acceptance");
+  expect(instructions).toContain("package_exposed");
   // The unconditional role line belongs to the opt-in Prompt only; in instructions it
   // would make Claude refuse to implement anything in every project using c2c.
   expect(instructions).not.toContain("You do not implement the task yourself");
@@ -60,4 +65,12 @@ test("the full workflow is still served as the c2c-workflow prompt", async () =>
   const text = (prompt.messages[0].content as { text: string }).text;
   expect(text).toContain("You are the **architect and reviewer**");
   expect(text).toContain("### Success Conditions");
+  expect(text).toContain("prepare acceptance after contract review");
+  expect(text).toContain("option combinations and edge paths with assertions that fail a partial fix");
+  expect(text).toMatch(/run\.sh.*outside the repo.*\$C2C_OUT\/results\.jsonl/);
+  expect(text).toMatch(/codex_acceptance_freeze.*codex_acceptance_status.*frozen.*delete the staging directory/);
+  expect(text).toContain("acceptance_package");
+  expect(text).toContain("evidence.acceptance");
+  expect(text).toContain("package_exposed");
+  expect(text).toMatch(/failing behavior in contract terms\. Never quote the package.*codex_acceptance_revise/);
 });

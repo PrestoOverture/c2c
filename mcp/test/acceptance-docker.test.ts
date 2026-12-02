@@ -83,10 +83,13 @@ function dockerStub(f: ReturnType<typeof fixture>, script: string, failure?: Fai
   const digest = createHash("sha256").update(script).digest("hex");
   writeFileSync(bin, `#!${process.execPath}
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 const argv = process.argv.slice(2);
 const failure = ${JSON.stringify(failure)};
-appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + "\\n");
+const log = ${JSON.stringify(log)};
+const state = (name) => log + "." + name;
+appendFileSync(log, JSON.stringify(argv) + "\\n");
 const orphans = ${JSON.stringify(join(f.root, "orphans"))};
 if (argv[0] === "ps" && existsSync(orphans)) process.stdout.write(readFileSync(orphans));
 if ((failure === "create" && argv[0] === "container") || (failure === "run" && argv[0] === "run")) {
@@ -98,22 +101,40 @@ if (failure === "create" && argv[0] === "rm") {
   process.exit(1);
 }
 const mounts = argv.filter((_, index) => argv[index - 1] === "-v");
-if (argv[0] === "run") writeFileSync(${JSON.stringify(log + ".out")}, mounts.find((mount) => mount.endsWith(":/out")).slice(0, -5));
-if (argv[0] === "run" && ${runScript}) writeFileSync(${JSON.stringify(log + ".work")}, mounts.find((mount) => mount.endsWith(":/work")).slice(0, -6));
+if (argv[0] === "container" && argv[1] === "create") {
+  const volume = argv[argv.indexOf("--mount") + 1].split(",").find((field) => field.startsWith("source=")).slice(7);
+  writeFileSync(state(argv[argv.indexOf("--name") + 1]), volume);
+}
+if (argv[0] === "cp") {
+  const volume = readFileSync(state(argv[2].split(":")[0]), "utf8");
+  copyFileSync(argv[1] + "/run.sh", state(volume));
+}
+if (argv[0] === "volume" && argv[1] === "rm") rmSync(state(argv.at(-1)), { force: true });
+if (argv[0] === "run") writeFileSync(state(argv[argv.indexOf("--name") + 1]), JSON.stringify({
+  out: mounts.find((mount) => mount.endsWith(":/out")).slice(0, -5),
+  work: mounts.find((mount) => mount.endsWith(":/work")).slice(0, -6),
+  volume: mounts.find((mount) => mount.endsWith(":/acceptance:ro")).slice(0, -15),
+}));
 if (argv[0] === "inspect") process.stdout.write("true");
 if (argv[0] === "stats") process.stdout.write("0.00%");
-if (argv[0] === "exec" && argv.includes("find")) process.stdout.write(${JSON.stringify(`./run.sh\0${digest}  ./run.sh\n`)});
+if (argv[0] === "exec" && argv.includes("find")) {
+  if (${runScript}) {
+    const { volume } = JSON.parse(readFileSync(state(argv[3]), "utf8"));
+    const checksum = createHash("sha256").update(readFileSync(state(volume))).digest("hex");
+    process.stdout.write("./run.sh\\0" + checksum + "  ./run.sh\\n");
+  } else process.stdout.write(${JSON.stringify(`./run.sh\0${digest}  ./run.sh\n`)});
+}
 if (argv[0] === "exec" && argv.includes("first setup")) {
   process.stdout.write(${JSON.stringify(privateOutput[0])});
   process.stderr.write(${JSON.stringify(privateOutput[1])});
   if (failure === "setup") process.exit(4);
 }
 if (argv[0] === "exec" && argv.at(-1) === "/acceptance/run.sh") {
-  const out = readFileSync(${JSON.stringify(log + ".out")}, "utf8");
+  const { out, work, volume } = JSON.parse(readFileSync(state(argv[1]), "utf8"));
   if (${runScript}) {
-    const work = readFileSync(${JSON.stringify(log + ".work")}, "utf8");
+    while (volume.endsWith("-v2") && existsSync(${JSON.stringify(join(f.root, "hold-revision"))})) await Bun.sleep(20);
     if (existsSync(work + "/pause.txt")) await Bun.sleep(120_000);
-    const result = spawnSync("sh", [${JSON.stringify(join(f.input.source_dir, "run.sh"))}], {
+    const result = spawnSync("sh", [state(volume)], {
       cwd: work, env: { C2C_OUT: out }, stdio: "inherit",
     });
     process.exit(result.status ?? 1);
@@ -373,6 +394,155 @@ function submitGate(f: ReturnType<typeof fixture>, package_id: string, name: str
 
 const jsonLines = (path: string) => readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 
+async function waitForRevision(client: Client, job_id: string, version: number) {
+  for (let i = 0; i < 600; i++) {
+    const result = await call(client, "codex_result", { job_id });
+    if (result.evidence?.acceptance?.version === version) return result;
+    await Bun.sleep(50);
+  }
+  throw new Error(`job ${job_id} did not receive acceptance version ${version}`);
+}
+
+test("keeps the active package through rejection and reruns every done job after a revision freezes", async () => {
+  const f = fixture(gatePackage);
+  const { bin } = dockerStub(f, gatePackage, undefined, true);
+  const env = gateEnv(f);
+  const hold = join(f.root, "hold-revision");
+  let client: Client | undefined;
+  try {
+    client = await connect(f, { ...env, C2C_DOCKER_BIN: bin });
+    const { package_id } = await call(client, "codex_acceptance_freeze", f.input);
+    const original = await done(client, package_id);
+    const submit = async (name: string, extra = {}) => {
+      const { job_id } = await call(client!, "codex_implement", submitGate(f, package_id, name, { isolation: "worktree", ...extra }));
+      return waitForJob(client!, job_id);
+    };
+    const first = await submit("wrong");
+    expect(first.evidence).toMatchObject({ passed: false, acceptance: { version: 1, patch: { failed: [newTest] } } });
+
+    const invalidSource = await client.callTool({ name: "codex_acceptance_revise", arguments: {
+      package_id, source_dir: f.input.cwd, reason: "invalid source",
+    } });
+    expect(invalidSource.isError).toBe(true);
+    expect(invalidSource.content).toEqual([expect.objectContaining({ text: expect.stringContaining("outside the repository") })]);
+    expect(await call(client, "codex_acceptance_status", { package_id })).toMatchObject({ state: "frozen", version: 1 });
+
+    writeFileSync(hold, "");
+    writeFileSync(join(f.input.source_dir, "run.sh"), gatePackage.replace("outcome=fail", "outcome=pass"));
+    const revise = (reason: string) => call(client!, "codex_acceptance_revise", { package_id, source_dir: f.input.source_dir, reason });
+    expect(await revise("invalid draft")).toEqual({ package_id, version: 2, state: "checking" });
+    await waitForStatus(client, package_id, (status) => status.step === "base_1:test");
+    expect(await call(client, "codex_acceptance_status", { package_id })).toMatchObject({ version: 2, active_version: 1, state: "checking" });
+    const concurrent = await client.callTool({ name: "codex_acceptance_revise", arguments: {
+      package_id, source_dir: f.input.source_dir, reason: "overlapping revision",
+    } });
+    expect(concurrent.isError).toBe(true);
+    expect(concurrent.content).toEqual([expect.objectContaining({ text: expect.stringContaining("already in progress") })]);
+    const second = await submit("good");
+    expect(second.evidence).toMatchObject({ passed: true, acceptance: { version: 1 } });
+    rmSync(hold);
+
+    expect(await done(client, package_id)).toMatchObject({ state: "rejected", version: 2, active_version: 1 });
+    expect(await call(client, "codex_result", { job_id: first.job_id })).toMatchObject({ evidence: first.evidence });
+    expect(await call(client, "codex_result", { job_id: second.job_id })).toMatchObject({ evidence: second.evidence });
+    const independentFailure = await submit("wrong", { verify_commands: ["exit 17"] });
+    expect(independentFailure).toMatchObject({ acceptance_version: 1, evidence: { passed: false } });
+    expect(independentFailure.evidence).not.toHaveProperty("acceptance");
+    const results = () => jsonLines(join(f.root, "jobs", "outcomes.jsonl"));
+    expect(results().filter((entry) => entry.kind === "acceptance_revision")).toEqual([]);
+
+    const workerInputs = jsonLines(env.MOCK_PROMPT_FILE);
+    const workerGoals = jsonLines(env.GOAL_SET_LOG);
+    const jobs = [first, second, independentFailure];
+    const paths = jobs.map((job) => job.isolation.worktree_path);
+    for (const path of paths) writeFileSync(join(path, "last-edit"), "post-job patch");
+    const treeState = () => paths.map((cwd) => execFileSync("git", ["status", "--porcelain=v2", "--branch"], { cwd, encoding: "utf8" }));
+    const before = treeState();
+    writeFileSync(join(f.input.cwd, "moved-head"), "must not be on original base");
+    f.commit("move main after freeze");
+    writeFileSync(join(f.input.source_dir, "run.sh"), gatePackage.replace(
+      "[ -f good.txt ] || [ -f overlap-marker ]", "([ -f wrong.txt ] && [ -f last-edit ]) || [ -f moved-head ]",
+    ));
+    const reason = "check the behavior the contract requested";
+    expect(await revise(reason)).toEqual({ package_id, version: 2, state: "checking" });
+    rmSync(f.input.source_dir, { recursive: true });
+    expect(await done(client, package_id)).toMatchObject({
+      version: 2, state: "frozen", base_commit: original.base_commit, volume: `c2c-acc-${package_id}-v2`, reason,
+    });
+    for (const [index, job] of jobs.entries()) {
+      const result = await waitForRevision(client, job.job_id, 2);
+      expect(result).toMatchObject({
+        turns: job.turns, thread_id: job.thread_id, state: "done", acceptance_version: 2,
+        evidence: { passed: index === 0, acceptance: { version: 2, passed: index !== 1 } },
+      });
+      expect(results()).toContainEqual(expect.objectContaining({
+        job_id: job.job_id, kind: "acceptance_revision", package_id, version: 2, reason,
+        evidence: expect.objectContaining({ passed: index === 0 }),
+      }));
+    }
+    expect(results()).toContainEqual(expect.objectContaining({ kind: "acceptance_revision", package_id, version: 2, reason }));
+    expect(treeState()).toEqual(before);
+    expect(jsonLines(env.MOCK_PROMPT_FILE)).toEqual(workerInputs);
+    expect(jsonLines(env.GOAL_SET_LOG)).toEqual(workerGoals);
+  } finally {
+    rmSync(hold, { force: true });
+    await client?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 35_000);
+
+test("scans full command and file items before transcript capping", async () => {
+  const f = fixture(gatePackage);
+  const { bin } = dockerStub(f, gatePackage, undefined, true);
+  const events = join(f.root, "events.json");
+  let client: Client | undefined;
+  try {
+    client = await connect(f, { ...gateEnv(f), C2C_DOCKER_BIN: bin, MOCK_EVENTS_FILE: events });
+    const { package_id } = await call(client, "codex_acceptance_freeze", f.input);
+    expect((await done(client, package_id)).state).toBe("frozen");
+    const cases: [string, boolean][] = [
+      ["docker volume ls", true], ["docker cp x:/path /tmp/out", true],
+      ["docker run -v x:/y", true], ["docker create -v x:/y alpine", true],
+      ["docker container create --mount=source=x,target=/y alpine", true],
+      ["docker run --mount type=volume,source=x,target=/y alpine", true],
+      ["echo c2c-acc-private", true], [`echo ${package_id}`, true],
+      [`cat "${f.metadata}/packages.json"`, true],
+      ["docker build .", false], ["npm test", false], ["docker run alpine echo test", false],
+    ];
+    const event = (method: string, item: Record<string, unknown>) => ({ method, params: { item } });
+    for (const [command, exposed] of cases) {
+      // The only matching text is beyond the per-entry cap, and this item is then evicted.
+      const text = ":" + " ".repeat(550) + "&& " + command;
+      const item = { type: "commandExecution", id: "checked", command: text };
+      writeFileSync(events, JSON.stringify([
+        event("item/started", item),
+        event("item/completed", item),
+        ...Array.from({ length: 205 }, (_, i) => event("item/completed", { type: "commandExecution", id: `other-${i}`, command: "pwd" })),
+      ]));
+      const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, "good"));
+      const status = await waitForJob(client, job_id);
+      const result = await call(client, "codex_result", { job_id });
+      for (const output of [status, result]) {
+        expect(output.package_exposed).toBe(exposed);
+        expect(output.transcript_tail.some((entry: { detail: string }) => entry.detail === text.slice(0, 500))).toBe(false);
+        if (exposed) expect(output.package_exposure_items).toEqual([{ item_id: "checked", type: "commandExecution", text }]);
+      }
+    }
+    const path = join(f.metadata, "package.json");
+    writeFileSync(events, JSON.stringify([
+      event("item/started", { type: "fileChange", id: "opening", changes: [{ path }] }),
+    ]));
+    const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, "good"));
+    await waitForJob(client, job_id);
+    expect(await call(client, "codex_result", { job_id })).toMatchObject({
+      package_exposed: true, package_exposure_items: [{ item_id: "opening", type: "fileChange", text: path }],
+    });
+  } finally {
+    await client?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 35_000);
+
 test("MCP evidence gates frozen tests and keeps acceptance identifiers out of worker inputs", async () => {
   const f = fixture(gatePackage);
   const { bin, log } = dockerStub(f, gatePackage, undefined, true);
@@ -548,19 +718,22 @@ test("MCP reports an active acceptance stall and cancels it by job id", async ()
   }
 }, 35_000);
 
-test.skipIf(process.env.C2C_LIVE_DOCKER !== "1")("gates a wrong and a right patch with a frozen Alpine package", async () => {
+test.skipIf(process.env.C2C_LIVE_DOCKER !== "1")("gates patches and corrects a wrong-package failure with live Docker", async () => {
   const f = fixture(gatePackage);
   const docker = process.env.C2C_DOCKER_BIN ?? "docker";
   let client: Client | undefined;
   let id: string | undefined;
   try {
-    client = await connect(f, gateEnv(f));
+    const env = gateEnv(f);
+    client = await connect(f, env);
     const { package_id } = await call(client, "codex_acceptance_freeze", { ...f.input, network: "none" });
     id = package_id;
     expect((await done(client, package_id)).state).toBe("frozen");
     rmSync(f.input.source_dir, { recursive: true });
+    const jobs: string[] = [];
     for (const [name, passed] of [["wrong", false], ["good", true]] as const) {
       const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, name, { isolation: "worktree" }));
+      jobs.push(job_id);
       const { evidence } = await waitForJob(client, job_id);
       expect(evidence).toMatchObject({
         passed, acceptance: {
@@ -568,10 +741,24 @@ test.skipIf(process.env.C2C_LIVE_DOCKER !== "1")("gates a wrong and a right patc
         },
       });
     }
+    const prompts = jsonLines(env.MOCK_PROMPT_FILE);
+    mkdirSync(f.input.source_dir);
+    writeFileSync(join(f.input.source_dir, "run.sh"), gatePackage.replace("[ -f good.txt ] ||", "[ -f wrong.txt ] ||"));
+    const reason = "v1 checked the wrong behavior";
+    expect(await call(client, "codex_acceptance_revise", { package_id, source_dir: f.input.source_dir, reason }))
+      .toEqual({ package_id, version: 2, state: "checking" });
+    rmSync(f.input.source_dir, { recursive: true });
+    expect(await done(client, package_id)).toMatchObject({ state: "frozen", version: 2, reason });
+    expect(await waitForRevision(client, jobs[0], 2)).toMatchObject({
+      evidence: { passed: true, acceptance: { digest_ok: true, patch: { failed: [], errors: [], missing: [] } } },
+      state: "done", turns: 1, acceptance_version: 2,
+    });
+    expect(await waitForRevision(client, jobs[1], 2)).toMatchObject({ evidence: { passed: false, acceptance: { version: 2 } } });
+    expect(jsonLines(env.MOCK_PROMPT_FILE)).toEqual(prompts);
   } finally {
     try {
       await client?.close();
-      if (id) execFileSync(docker, ["volume", "rm", `c2c-acc-${id}-v1`], { stdio: "ignore" });
+      if (id) execFileSync(docker, ["volume", "rm", "-f", `c2c-acc-${id}-v1`, `c2c-acc-${id}-v2`], { stdio: "ignore" });
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }

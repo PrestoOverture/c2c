@@ -25,6 +25,7 @@ export interface ContainerRun extends PackageVolume {
 
 export interface ContainerEngine {
   fill(pkg: PackageVolume, sourceDir: string): Promise<void>;
+  clearVolume(name: string): Promise<void>;
   start(run: ContainerRun): Promise<void>;
   exec(name: string, args: string[], opts?: ExecOptions): Promise<CommandResult>;
   sampleCpu(name: string): Promise<number | undefined>;
@@ -146,6 +147,10 @@ export class DockerEngine implements ContainerEngine {
   private async require(args: string[]) {
     const result = await this.command(args, { diagnostics: "stderr" });
     if (result.exit_code !== 0) throw new DockerCommandError(result.output_tail);
+  }
+
+  async clearVolume(name: string) {
+    await this.require(["volume", "rm", "-f", name]);
   }
 
   async fill({ image, volume, package_id }: PackageVolume, sourceDir: string) {

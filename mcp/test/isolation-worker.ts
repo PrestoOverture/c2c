@@ -33,6 +33,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       send({ method: "turn/started", params: {} });
       const prompt = params.input[0].text as string;
       if (process.env.MOCK_PROMPT_FILE) appendFileSync(process.env.MOCK_PROMPT_FILE, JSON.stringify(prompt) + "\n");
+      if (process.env.MOCK_EVENTS_FILE) {
+        for (const event of JSON.parse(readFileSync(process.env.MOCK_EVENTS_FILE, "utf8"))) send(event);
+      }
       const name = /write:([a-z]+)/.exec(prompt)?.[1] ?? "worker";
       // Delay the write so concurrent tests exercise overlapping worker runs.
       setTimeout(() => {

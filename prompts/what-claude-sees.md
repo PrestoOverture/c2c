@@ -6,22 +6,21 @@ Everything the c2c MCP server puts in front of Claude Code, verbatim. Read this 
 
 | Layer | When Claude sees it | Size |
 |---|---|---|
-| [Server instructions](#1-server-instructions) | Automatically, injected into the system prompt on connect | 926 chars |
-| [`c2c-workflow` Prompt](#2-the-c2c-workflow-prompt) | Only when the user runs `/mcp__<server>__c2c-workflow` | 3903 chars |
-| [Tool descriptions](#3-tool-descriptions) | Automatically, as tool definitions | 10 tools |
+| [Server instructions](#1-server-instructions) | Automatically, injected into the system prompt on connect | 992 chars |
+| [`c2c-workflow` Prompt](#2-the-c2c-workflow-prompt) | Only when the user runs `/mcp__<server>__c2c-workflow` | 4688 chars |
+| [Tool descriptions](#3-tool-descriptions) | Automatically, as tool definitions | 11 tools |
 
 ## 1. Server instructions
 
 Always in context, so kept short. They activate only when the user asks to delegate to Codex; ordinary requests are handled as usual.
 
 ```text
-When the user asks to delegate work to Codex (or to use c2c), act as architect and reviewer, not implementer:
-1. Draft a Goal Contract; show it and get user approval before codex_implement.
-2. codex_estimate, then codex_implement: pass verify_commands, test_paths and scope (setup_commands for dependencies); poll codex_status and report progress.
-3. Read evidence first in codex_result: read unfalsified, tests_modified, out_of_scope and new_unclassified; review judges intent and constraints, never trusts the handoff alone. On failure, send a Delta Contract via codex_rework.
-If a Codex job itself fails (error, 0 tokens, no handoff), report it and wait; don't implement the task yourself unless the user explicitly asks.
-Isolated: codex_merge verifies/integrates; cleanup=true. On conflict or verification_failed, codex_rework sync_target:true merges target into the job before work.
-Full formats: the c2c-workflow prompt.
+When asked to delegate to Codex or use c2c, act as architect and reviewer.
+1. Draft and review the Goal Contract with the user for approval. For acceptance, cover option combinations and edge paths with tests that fail partial fixes. Stage run.sh (writes results.jsonl) outside the repo. Call codex_acceptance_freeze, wait for frozen, then delete staging.
+2. Run codex_estimate and codex_implement with verify_commands, setup_commands, test_paths, scope and acceptance_package as applicable. Poll codex_status and report progress.
+3. Read codex_result evidence first, including evidence.acceptance, package_exposed and falsification. Report job errors and wait. For code failures, use codex_rework with a Delta that describes failing contract behavior and never quotes the package. For a wrong package, use codex_acceptance_revise.
+4. Integrate isolated work via codex_merge. Use sync_target:true for conflicts or verification failures on merge.
+Full workflow and formats are in c2c-workflow.
 ```
 
 ## 2. The `c2c-workflow` Prompt
@@ -35,12 +34,13 @@ You are the **architect and reviewer**. Codex is the **implementer**. You draft 
 
 1. **User decides** what to build or fix.
 2. **You draft a Goal Contract** (format below), declaring test_paths for tests (including new tests) and scope for allowed production changes as git glob pathspecs relative to the job cwd. Show it to the user for approval.
-3. **You send it** — `codex_estimate` to check budget, then `codex_implement`. Pass verification commands as `verify_commands`, dependency setup as `setup_commands`, and the declared `test_paths` and `scope`.
-4. **You poll** — `codex_status` until terminal. Report progress to the user.
-5. **You review** — `codex_result`: read evidence first, then the handoff. Check advisory `scope_overlap` for planned/changed files shared with other unmerged isolated jobs. Review judges intent (see Review below).
-6. **User approves** your findings.
+3. **You prepare acceptance after contract review**, if using a package. Stage `run.sh` outside the repo with any fixtures. The script writes `$C2C_OUT/results.jsonl`. Cover option combinations and edge paths with assertions that fail a partial fix. Call `codex_acceptance_freeze`, poll `codex_acceptance_status` until `frozen`, then delete the staging directory.
+4. **You send it** — `codex_estimate` to check budget, then `codex_implement`. Pass verification commands as `verify_commands`, dependency setup as `setup_commands`, and the declared `test_paths` and `scope`. Attach the frozen id as `acceptance_package` and keep package contents out of the contract.
+5. **You poll** — `codex_status` until terminal. Report progress to the user.
+6. **You review** — read evidence first in `codex_result`, including `evidence.acceptance` and the `package_exposed` flag with any matching items. Then read the handoff and check advisory `scope_overlap` for planned/changed files shared with other unmerged isolated jobs. Review judges intent (see Review below).
+7. **User approves** your findings.
 
-If review fails → draft a **Delta Contract** → `codex_rework` (same `job_id`, thread resumes) → re-enter at step 4.
+If the implementation fails review, draft a **Delta Contract** describing the failing behavior in contract terms. Never quote the package. Call `codex_rework` with the same `job_id` and return to polling. If the package is wrong, use `codex_acceptance_revise` with corrected staging and a reason. After it freezes, check the updated job evidence.
 
 For isolated work, use `codex_merge` after passing evidence. On `conflict` or `verification_failed`, send rework with `sync_target: true`: the server merges the target tip into the job worktree before the worker starts, lists conflicts in its prompt, and commits resolutions before evidence. Read `sync.unresolved`; remaining markers fail evidence. The evidence base moves to the synced tip, excluding target changes; `up_to_date` keeps the base. Retry `codex_merge` after evidence passes.
 
@@ -142,7 +142,7 @@ Resume the Codex thread from a previous implement job and hand it a Delta Contra
 
 ### `codex_merge`
 
-Serially integrate the latest job on the requested worktree lineage. Requires done, no active/pending jobs on the worktree, and evidence.passed=true. Merges with --no-ff in a temporary worktree, re-runs setup, verification and any attached acceptance package, then fast-forwards target_branch. Returns merged, conflict (files), verification_failed (evidence), acceptance_failed (evidence), target_blocked, or refused. For conflict, verification_failed or acceptance_failed, send a Delta Contract via codex_rework with sync_target:true to merge the target into the job and resolve there. Failures preserve target and job trees. cleanup defaults to true: remove job worktree and branch after merging; discard=true removes them without merging. Status/result expose the latest merge record; each attempt logs kind=merge. Cleanup/discard prevents further rework.
+Serially integrate the latest job on the requested worktree lineage. Requires done, no active/pending jobs on the worktree, and evidence.passed=true. Merges with --no-ff in a temporary worktree, re-runs setup, verification and any attached acceptance package, then fast-forwards target_branch. Returns merged, conflict (files), verification_failed (evidence), acceptance_failed (evidence), target_blocked, or refused. For implementation failures, send a Delta Contract via codex_rework with sync_target:true to merge the target into the job and resolve there. If acceptance failed because the package is wrong, use codex_acceptance_revise. Failures preserve target and job trees. cleanup defaults to true: remove job worktree and branch after merging; discard=true removes them without merging. Status/result expose the latest merge record; each attempt logs kind=merge. Cleanup/discard prevents further rework.
 
 - `job_id` — Any job id in the isolated worktree lineage; resolves its latest job.
 - `cleanup` (optional) — Remove job worktree and branch after a successful merge.
@@ -165,9 +165,17 @@ Validate a staged package, copy it into a Docker volume, and start two backgroun
 - `network` (optional) — Docker network for each run. Defaults to bridge.
 - `base_commit` (optional) — Git commit to check. Defaults to HEAD.
 
+### `codex_acceptance_revise`
+
+Stage the next version in a new Docker volume and check it on the original base. The current version remains active until the revision freezes. On freeze, the server reruns the gate for finished jobs without starting Codex.
+
+- `package_id` — Id of the frozen package to revise.
+- `source_dir` — Absolute staging directory outside the repository. It must contain a regular run.sh and have no symlinks.
+- `reason` — Why the package is being revised. Recorded in outcomes.jsonl when the revision freezes.
+
 ### `codex_acceptance_status`
 
-Read package metadata, its current step, and the base-check report with per-run setup and test durations and scratch bytes. A stalled run reports stalled: true and continues running.
+Read package metadata, its current step, and the base-check report with per-run setup and test durations and scratch bytes. A pending or rejected revision reports active_version for the frozen version still in use. A stalled run reports stalled: true and continues running.
 
 - `package_id` — Package id returned by codex_acceptance_freeze.
 
@@ -180,12 +188,12 @@ Stop the active acceptance run on its owning server and record infra_error "canc
 
 ### `codex_status`
 
-Status of a blocked, queued, running, or finished Codex job: dependency, state, queue position, thread id, parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. Active acceptance runs expose step and stalled. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note; absent for default jobs. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure.
+Status of a blocked, queued, running, or finished Codex job: dependency, state, queue position, thread id, parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. Active acceptance runs expose step and stalled. The package_exposed flag and package_exposure_items report matching worker activity. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note; absent for default jobs. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure.
 
 - `job_id` — Job id returned by codex_implement or codex_rework.
 
 ### `codex_result`
 
-Final result of a finished job: Codex's final message, the parsed structured handoff (Changed Files / Validation / Success Conditions / Risks & Deviations — a missing section is itself a review failure), server verification evidence (including falsification.unfalsified and changes.tests_modified / out_of_scope / new_unclassified), and final goal state. Read evidence first for mechanical pass/fail; review judges intent and constraints. Includes parent_job_id, root_job_id and rework_round. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note; evidence includes committed branch changes against that base. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure. Errors if the job is not finished.
+Final result of a finished job: Codex's final message, the parsed structured handoff (Changed Files / Validation / Success Conditions / Risks & Deviations — a missing section is itself a review failure), server verification evidence (including falsification.unfalsified and changes.tests_modified / out_of_scope / new_unclassified), and final goal state. Read evidence first for mechanical pass/fail, including evidence.acceptance when present; review judges intent and constraints. Read package_exposed and package_exposure_items for matching worker activity. Includes parent_job_id, root_job_id and rework_round. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note; evidence includes committed branch changes against that base. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure. Errors if the job is not finished.
 
 - `job_id` — Job id returned by codex_implement or codex_rework.
