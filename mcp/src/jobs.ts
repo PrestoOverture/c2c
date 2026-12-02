@@ -3,12 +3,13 @@
 // turn, and lets Codex's server-side goal-continuation loop run until the goal
 // is terminal (complete / budget_limited) or the thread goes quiet.
 import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
 import { CodexAppServer, type Json } from "./codex-client.ts";
 import { parseHandoff, type Handoff } from "./contracts.ts";
 import { writeLog } from "./log.ts";
 import { createJobStore, defaultStateDir } from "./store.ts";
-import { collectEvidence, type Evidence } from "./evidence.ts";
-import { appendMergeOutcome, appendOutcome } from "./outcomes.ts";
+import { collectEvidence, git, patchAcceptanceTarget, type Evidence } from "./evidence.ts";
+import { appendMergeOutcome, appendOutcome, appendRevisionOutcome } from "./outcomes.ts";
 import { commitIsolatedWork, isolatedMergeHead, prepareIsolation, syncIsolationTarget, unresolvedSyncFiles, validateIsolation, type Isolation, type TargetSync } from "./isolation.ts";
 import { mergeIsolatedWork, type MergeResult } from "./merge.ts";
 import { acceptanceUnavailable, type AcceptanceGate, type AcceptancePackage, type AcceptanceStore } from "./acceptance.ts";
@@ -114,6 +115,8 @@ export interface Job {
   test_paths?: string[];
   scope?: string[];
   acceptancePackage?: AcceptancePackage;
+  acceptanceSnapshot?: { repo: string; commit: string };
+  packageExposureItems?: { item_id?: string; type: string; text: string }[];
   evidence?: Evidence | null;
   /** Resolved execution directory, absent from records saved by older servers. */
   cwd?: string;
@@ -625,6 +628,49 @@ function acceptanceGate(job: Job, store: AcceptanceStore | undefined, phase: "pa
     : acceptanceUnavailable(pkg, "acceptance metadata unavailable");
 }
 
+async function revisionTarget(job: Job, base: string, packageRepo: string) {
+  const cwd = job.isolation?.worktree_path ?? job.cwd;
+  if (cwd) {
+    const source = await realpath(cwd).catch(() => undefined);
+    if (source) {
+      const repo = (await git(source, ["rev-parse", "--show-toplevel"])).replace(/\n$/, "");
+      return patchAcceptanceTarget(repo, base);
+    }
+  }
+  if (job.acceptanceSnapshot) return { ...job.acceptanceSnapshot, base_commit: base };
+  // Older records may only have the merge commit, whose second parent is the job tip.
+  const merge = job.isolation?.worktree_path && latestLineageJob(job).merge;
+  if (merge && merge.status === "merged" && merge.commit) {
+    const commit = (await git(packageRepo, ["rev-parse", `${merge.commit}^2`])).trim();
+    return { repo: packageRepo, base_commit: base, commit };
+  }
+}
+
+async function refreshAcceptance(job: Job, acceptance: AcceptanceStore) {
+  const previous = job.acceptancePackage;
+  const record = previous && acceptance.frozenRecord(previous.package_id);
+  if (!previous || !record || record.version <= previous.version) return;
+  const pkg = { package_id: record.package_id, version: record.version };
+  const base = job.evidence?.base_commit ?? job.isolation?.base_commit ?? record.base_commit;
+  const target = await revisionTarget(job, base, record.repo).catch(() => undefined);
+  const result = await acceptance.runJob(job.id, pkg, "patch", target);
+  if (acceptance.frozenRecord(pkg.package_id)?.version !== pkg.version) return refreshAcceptance(job, acceptance);
+
+  const evidence: Evidence = job.evidence ?? {
+    environment: target ? "worktree" : "in_place", base_commit: target ? base : null, passed: false,
+    setup: [], commands: [], falsification: { ran: false, setup: [], commands: [], unfalsified: [] },
+  };
+  const passed = result.passed && !evidence.error && !job.sync?.unresolved.length &&
+    [...evidence.setup, ...evidence.commands].every(({ exit_code, timed_out }) => exit_code === 0 && !timed_out);
+  const falsification = passed && evidence.falsification.skipped_reason === "evidence failed"
+    ? { ...evidence.falsification, skipped_reason: job.verify_commands?.length ? "not run during acceptance revision" : "no verify_commands" }
+    : evidence.falsification;
+  job.evidence = { ...evidence, acceptance: result, passed, falsification };
+  job.acceptancePackage = pkg;
+  store.save(job);
+  appendRevisionOutcome(pkg, record.reason!, job);
+}
+
 /**
  * Manages job attempts, overall execution deadline, and automatic retries for pre-first-turn process crashes.
  *
@@ -700,6 +746,15 @@ async function runJob(job: Job, opts: StartJobOptions) {
       }
       report(job.evidence ? `verification ${job.evidence.passed ? "passed" : "failed"}` : "no verification commands; evidence is null");
       if (job.isolation && !captureBeforeEvidence) await commitIsolatedWork(job.isolation, job.id);
+      if (job.acceptancePackage && job.isolation?.worktree_path) {
+        const path = job.isolation.worktree_path;
+        const [repo, commit] = await Promise.all([
+          git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+          git(path, ["rev-parse", "HEAD"]),
+        ]);
+        job.acceptanceSnapshot = { repo: repo.replace(/\n$/, ""), commit: commit.trim() };
+      }
+      if (job.acceptancePackage && opts.acceptanceStore) await refreshAcceptance(job, opts.acceptanceStore);
       finish(job, "done");
       return;
     }
@@ -884,6 +939,15 @@ async function runAttempt(job: Job, opts: StartJobOptions, timeoutMs: number): P
    * @param params - Notification parameters payload
    */
   function handleNotification(method: string, params: Json) {
+    const p: any = params ?? {};
+    if (method === "item/started" || method === "item/completed") {
+      const item = p.item ?? p;
+      scanExposure(item, String(item?.type ?? ""), item?.id);
+    } else if (method === "item/fileChange/patchUpdated") {
+      scanExposure(p.changes, "fileChange", p.itemId);
+    } else if (method === "item/commandExecution/terminalInteraction") {
+      scanExposure(p.stdin, "commandExecution", p.itemId);
+    }
     if (finalizing || (job.state !== "starting" && job.state !== "running")) return;
     writeLog("debug", "codex_notification", {
       job_id: job.id,
@@ -892,7 +956,6 @@ async function runAttempt(job: Job, opts: StartJobOptions, timeoutMs: number): P
       params: params ?? null,
     });
     recordActivity();
-    const p: any = params ?? {};
     switch (method) {
       case "turn/started": {
         activeTurn = true;
@@ -978,6 +1041,29 @@ async function runAttempt(job: Job, opts: StartJobOptions, timeoutMs: number): P
       default:
         break;
     }
+  }
+
+  function scanExposure(item: unknown, type: string, id: unknown) {
+    const acceptance = opts.acceptanceStore;
+    if (!acceptance || !/^(?:command(?:execution)?|file(?:change|access|read|write|edit)?)$/i.test(type.replace(/[-_]/g, ""))) return;
+    const matches = new Set<string>();
+    function visit(value: unknown) {
+      if (typeof value === "string") {
+        if (acceptance!.exposureMatch(value)) matches.add(value);
+      } else if (value && typeof value === "object") {
+        for (const field of Object.values(value)) visit(field);
+      }
+    }
+    visit(item);
+    if (!matches.size) return;
+    const item_id = typeof id === "string" ? id : undefined;
+    const items = job.packageExposureItems ??= [];
+    for (const text of matches) {
+      if (!items.some((match) => match.item_id === item_id && match.type === type && match.text === text)) {
+        items.push({ item_id, type, text });
+      }
+    }
+    store.save(job);
   }
 
   /**
@@ -1091,6 +1177,20 @@ async function runAttempt(job: Job, opts: StartJobOptions, timeoutMs: number): P
 // locked synchronously before the first git await, so it cannot race verification.
 let mergeTail: Promise<unknown> = Promise.resolve();
 const mergingWorktrees = new Set<string>();
+
+export function recheckRevisedJobs(acceptance: AcceptanceStore, packageId?: string) {
+  const attempt = mergeTail.then(async () => {
+    for (const job of listJobs()) {
+      if (job.state === "done" && job.acceptancePackage && (!packageId || job.acceptancePackage.package_id === packageId)) {
+        await refreshAcceptance(job, acceptance);
+      }
+    }
+  });
+  const done = attempt.catch((error) => { writeLog("error", "acceptance_revision_failed", { error: String(error) }); });
+  mergeTail = done;
+  return done;
+}
+
 function latestLineageJob(requested: Job): Job {
   const path = requested.isolation?.worktree_path;
   const lineage = path ? [requested, ...listJobs().filter((job) => job.isolation?.worktree_path === path)] : [requested];
@@ -1114,10 +1214,11 @@ export function mergeJob(id: string, options: {
       // Discard exists for work that failed: it needs neither a done job nor passing evidence.
       if (!options.discard && job.state !== "done") throw new Error(`latest job ${job.id} is ${job.state}, not done`);
       if (lineage.some((item) => !["done", "error", "timeout"].includes(item.state))) throw new Error("worktree has an active or pending job");
+      mergingWorktrees.add(path);
+      if (!options.discard && job.acceptancePackage && options.acceptanceStore) await refreshAcceptance(job, options.acceptanceStore);
       if (!options.discard && (job.evidence?.passed !== true || (!job.verify_commands?.length && !job.acceptancePackage))) {
         throw new Error(job.acceptancePackage ? "merge requires passing server evidence" : "merge requires passing server evidence and verify_commands");
       }
-      mergingWorktrees.add(path);
       result = await mergeIsolatedWork({ ...options, job_id: job.id, isolation: job.isolation,
         cwd: job.isolationCwd!, verify_commands: job.verify_commands, setup_commands: job.setup_commands,
         acceptance: acceptanceGate(job, options.acceptanceStore, "merge") });

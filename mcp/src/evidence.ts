@@ -178,6 +178,14 @@ async function populateSnapshot(repo: string, sourceCwd: string, worktree: strin
   }
 }
 
+export function patchAcceptanceTarget(repo: string, base: string) {
+  return {
+    repo,
+    base_commit: base,
+    populate: (snapshot: string) => populateSnapshot(repo, repo, snapshot, base),
+  };
+}
+
 export async function runChecks(opts: EvidenceOptions, cwd: string, label = "") {
   const setup: CommandEvidence[] = [];
   const commands: CommandEvidence[] = [];
@@ -244,11 +252,7 @@ export async function collectEvidence(input: EvidenceOptions): Promise<Evidence 
     if (evidence.passed && opts.acceptance) {
       const base = evidence.base_commit;
       const sourceRepo = repo;
-      evidence.acceptance = await opts.acceptance(sourceRepo && base ? {
-        repo: sourceRepo,
-        base_commit: base,
-        populate: (snapshot) => populateSnapshot(sourceRepo, sourceCwd, snapshot, base),
-      } : undefined);
+      evidence.acceptance = await opts.acceptance(sourceRepo && base ? patchAcceptanceTarget(sourceRepo, base) : undefined);
       evidence.passed = evidence.acceptance.passed;
     }
     const falsification = evidence.falsification;

@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { constants, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { git } from "./evidence.ts";
 import { DockerCommandError, DockerEngine, ownerExited, runAcceptance, type AcceptanceNetwork, type ContainerEngine, type RunTiming } from "./runner.ts";
 
@@ -13,6 +13,12 @@ interface FreezeInput {
   setup_commands?: string[];
   network?: AcceptanceNetwork;
   base_commit?: string;
+}
+
+interface ReviseInput {
+  package_id: string;
+  source_dir: string;
+  reason: string;
 }
 
 interface TestResult {
@@ -106,6 +112,7 @@ interface AcceptanceRecord {
   base_check: { runs: RunReport[]; problems: TestProblem[] };
   error?: string;
   output_tail?: string;
+  reason?: string;
 }
 
 type FileDigest = { path: Buffer; sha256: string };
@@ -146,6 +153,28 @@ async function stagedDigest(dir: string) {
     throw new Error("source_dir must contain a regular run.sh");
   }
   return digestFiles(files);
+}
+
+async function validateSource(source: string, repo: string) {
+  if (!isAbsolute(source)) throw new Error("source_dir must be absolute");
+  let sourceDir: string;
+  try {
+    const path = source.replace(/\/+$/, "") || "/";
+    if (!(await lstat(path)).isDirectory()) throw new Error();
+    sourceDir = await realpath(path);
+  } catch {
+    throw new Error("source_dir must be an existing directory");
+  }
+  const fromRepo = relative(repo, sourceDir);
+  if (!fromRepo || (fromRepo !== ".." && !fromRepo.startsWith(`..${sep}`) && !isAbsolute(fromRepo))) {
+    throw new Error("source_dir must be outside the repository");
+  }
+  try {
+    return { sourceDir, digest: await stagedDigest(sourceDir) };
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("source_dir must ")) throw error;
+    throw new Error("source_dir could not be read");
+  }
 }
 
 function containerDigest(output: Buffer) {
@@ -212,6 +241,7 @@ function baseProblems(first: TestResult[], second: TestResult[]): TestProblem[] 
 export function createAcceptanceStore(
   dir = process.env.C2C_ACCEPTANCE_DIR ?? join(homedir(), ".claude2codex", "acceptance"),
   engine: ContainerEngine = new DockerEngine(),
+  onRevision?: (pkg: AcceptancePackage, reason: string) => Promise<void>,
 ) {
   const records = new Map<string, AcceptanceRecord>();
   const active = new Map<string, { controller: AbortController; done: Promise<void> }>();
@@ -220,20 +250,21 @@ export function createAcceptanceStore(
     done: Promise<AcceptanceEvidence>;
     status: { step: string; stalled: boolean };
   }>();
-  const recordPath = (id: string) => join(dir, `${id}.json`);
-  const packageId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+  const recordPath = (id: string, suffix = "") => join(dir, `${id}${suffix}.json`);
+  const uuid = String.raw`[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}`;
+  const packageId = new RegExp(`^${uuid}$`);
 
-  function read(id: string): AcceptanceRecord | undefined {
+  function read(id: string, suffix = ""): AcceptanceRecord | undefined {
     if (!packageId.test(id)) return;
     try {
-      const record = JSON.parse(readFileSync(recordPath(id), "utf8")) as AcceptanceRecord;
+      const record = JSON.parse(readFileSync(recordPath(id, suffix), "utf8")) as AcceptanceRecord;
       if (record?.package_id === id) return record;
     } catch (error) {
       if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
 
-  function persist(record: AcceptanceRecord) {
+  function persist(record: AcceptanceRecord, suffix = "", exclusive = false) {
     const { output_tail, base_check, ...metadata } = record;
     const runs = base_check.runs.map(({ output_tail, tests, ...timing }) => ({
       ...timing, tests: tests?.map(({ test, kind, outcome }) => ({ test, kind, outcome })),
@@ -242,7 +273,9 @@ export function createAcceptanceStore(
     const temp = join(dir, `.${record.package_id}-${randomUUID()}.tmp`);
     try {
       writeFileSync(temp, JSON.stringify({ ...metadata, base_check: { ...base_check, runs } }), { mode: 0o600 });
-      renameSync(temp, recordPath(record.package_id));
+      const path = recordPath(record.package_id, suffix);
+      if (exclusive) linkSync(temp, path);
+      else renameSync(temp, path);
     } finally {
       rmSync(temp, { force: true });
     }
@@ -262,20 +295,29 @@ export function createAcceptanceStore(
     }
     for (const file of files) {
       if (!file.endsWith(".json")) continue;
-      const id = file.slice(0, -5);
-      const record = read(id);
-      if (record?.state !== "checking" || !ownerExited(record.owner_pid)) continue;
+      const [id, kind, extension] = file.split(".");
+      if (kind !== "json" && !(kind === "pending" && extension === "json")) continue;
+      const suffix = kind === "pending" ? ".pending" : "";
+      const record = read(id, suffix);
+      if (!record || (!suffix && record.state !== "checking") || !ownerExited(record.owner_pid)) continue;
       // The owner may have saved its verdict and exited since the first read.
-      const latest = read(id);
-      if (latest?.state !== "checking" || latest.owner_pid !== record.owner_pid) continue;
-      finish(latest, "infra_error", "interrupted");
-      persist(latest);
+      const latest = read(id, suffix);
+      if (!latest || latest.owner_pid !== record.owner_pid || (!suffix && latest.state !== "checking")) continue;
+      if (latest.state === "checking") finish(latest, "infra_error", "interrupted");
+      persistVerdict(latest);
     }
   }
   recoverInterrupted();
 
   function persistVerdict(record: AcceptanceRecord) {
-    try { persist(record); } catch { finish(record, "infra_error", "metadata write failed"); }
+    try {
+      if (record.version === 1) persist(record);
+      else {
+        const id = record.package_id;
+        persist(record, ".pending");
+        renameSync(recordPath(id, ".pending"), recordPath(id, record.state === "frozen" ? "" : ".rejected"));
+      }
+    } catch { finish(record, "infra_error", "metadata write failed"); }
   }
 
   async function runPackage(
@@ -325,7 +367,65 @@ export function createAcceptanceStore(
     }
   }
 
-  const status = (id: string) => records.get(id) ?? read(id);
+  function frozenRecord(id: string) {
+    const record = read(id);
+    return record?.state === "frozen" ? record : undefined;
+  }
+
+  function status(id: string) {
+    const current = read(id);
+    const local = records.get(id);
+    // Only use in-memory progress and diagnostics for this exact staged record.
+    const withProgress = (record: AcceptanceRecord | undefined) => {
+      if (local && record && local.version === record.version && local.digest === record.digest &&
+        local.owner_pid === record.owner_pid && local.reason === record.reason &&
+        (local.state === record.state || record.state === "checking")) return local;
+      return record;
+    };
+    const pending = read(id, ".pending");
+    const candidate = withProgress(pending ?? read(id, ".rejected"));
+    if (candidate && candidate.version > (current?.version ?? 0)) {
+      if (pending && candidate.state === "frozen") {
+        return { ...candidate, state: "checking" as const, step: "publish", active_version: current?.version };
+      }
+      return { ...candidate, active_version: current?.version };
+    }
+    return withProgress(current);
+  }
+
+  async function stage(record: AcceptanceRecord, sourceDir: string) {
+    const { package_id, version } = record;
+    const revision = version > 1;
+    try {
+      persist(record, revision ? ".pending" : "", revision);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("acceptance revision already in progress");
+      throw new Error("acceptance metadata write failed");
+    }
+    if (revision && frozenRecord(package_id)?.version !== version - 1) {
+      rmSync(recordPath(package_id, ".pending"));
+      throw new Error("active package version changed during revision staging");
+    }
+    records.set(package_id, record);
+    try {
+      // Retry uses the next version again. Clear any files left by a rejected or interrupted attempt.
+      if (revision) await engine.clearVolume(record.volume);
+      await engine.fill(record, sourceDir);
+      const controller = new AbortController();
+      const done = new Promise<void>((resolve) => setImmediate(resolve))
+        .then(async () => {
+          await checkBase(record, controller.signal);
+          if (revision && record.state === "frozen") await onRevision?.({ package_id, version }, record.reason!);
+        })
+        .finally(() => { active.delete(package_id); });
+      active.set(package_id, { controller, done });
+    } catch (error) {
+      finish(record, "infra_error", "package copy failed");
+      if (error instanceof DockerCommandError) record.output_tail = error.output_tail;
+      persistVerdict(record);
+    }
+    return { package_id, version, state: "checking" as const };
+  }
 
   return {
     async freeze(input: FreezeInput) {
@@ -346,53 +446,26 @@ export function createAcceptanceStore(
       } catch {
         throw new Error("base_commit must resolve to a commit");
       }
-      let sourceDir: string;
-      try {
-        const source = input.source_dir.replace(/\/+$/, "") || "/";
-        if (!(await lstat(source)).isDirectory()) throw new Error();
-        sourceDir = await realpath(source);
-      } catch {
-        throw new Error("source_dir must be an existing directory");
-      }
-      const fromRepo = relative(repo, sourceDir);
-      if (!fromRepo || (fromRepo !== ".." && !fromRepo.startsWith(`..${sep}`) && !isAbsolute(fromRepo))) {
-        throw new Error("source_dir must be outside the repository");
-      }
-      let digest: string;
-      try {
-        digest = await stagedDigest(sourceDir);
-      } catch (error) {
-        if (error instanceof Error && error.message.startsWith("source_dir must ")) throw error;
-        throw new Error("source_dir could not be read");
-      }
-
+      const { sourceDir, digest } = await validateSource(input.source_dir, repo);
       const package_id = randomUUID();
-      const accepted = { package_id, version: 1, state: "checking" as const };
-      const record: AcceptanceRecord = {
-        ...accepted, owner_pid: process.pid, repo, cwd, base_commit, image: input.image, digest,
+      return stage({
+        package_id, version: 1, state: "checking", owner_pid: process.pid, repo, cwd, base_commit, image: input.image, digest,
         setup_commands: input.setup_commands ?? [], network: input.network ?? "bridge",
         volume: `c2c-acc-${package_id}-v1`, step: "copy", base_check: { runs: [], problems: [] },
-      };
-      records.set(package_id, record);
-      try {
-        persist(record);
-      } catch {
-        records.delete(package_id);
-        throw new Error("acceptance metadata write failed");
-      }
-      try {
-        await engine.fill(record, sourceDir);
-        const controller = new AbortController();
-        const done = new Promise<void>((resolve) => setImmediate(resolve))
-          .then(() => checkBase(record, controller.signal))
-          .finally(() => { active.delete(package_id); });
-        active.set(package_id, { controller, done });
-      } catch (error) {
-        finish(record, "infra_error", "package copy failed");
-        if (error instanceof DockerCommandError) record.output_tail = error.output_tail;
-        persistVerdict(record);
-      }
-      return accepted;
+      }, sourceDir);
+    },
+    async revise({ package_id, source_dir, reason }: ReviseInput) {
+      const original = frozenRecord(package_id);
+      if (!original) throw new Error("acceptance package must be frozen before revision");
+      if (!reason.trim()) throw new Error("revision reason must not be blank");
+      const { sourceDir, digest } = await validateSource(source_dir, original.repo);
+      if (read(package_id, ".pending") || active.has(package_id)) throw new Error("acceptance revision already in progress");
+      const { repo, cwd, base_commit, image, setup_commands, network, version } = frozenRecord(package_id)!;
+      return stage({
+        package_id, version: version + 1, owner_pid: process.pid, repo, cwd, base_commit, image, setup_commands, network,
+        digest, volume: `c2c-acc-${package_id}-v${version + 1}`, reason,
+        state: "checking", step: "copy", base_check: { runs: [], problems: [] },
+      }, sourceDir);
     },
     async cancel(id: string) {
       const check = active.get(id);
@@ -404,18 +477,29 @@ export function createAcceptanceStore(
       return { package_id: id, state: record.state, error: record.error };
     },
     status,
+    frozenRecord,
+    exposureMatch(text: string) {
+      const command = text.replace(/\\\r?\n/g, "");
+      return /c2c-acc-|C2C_ACCEPTANCE_DIR|\.claude2codex\/acceptance/.test(text)
+        || text.includes(resolve(dir))
+        || /\bdocker\s+(?:container\s+)?(?:volume|cp)\b/.test(command)
+        || /\bdocker\s+(?:container\s+)?(?:run|create)\s+[^;&|\n]*?(?<!\S)(?:-v(?:\s|=|(?=[^\s:]+:)|$)|--(?:mount|volume)(?:\s|=|$))/.test(command)
+        || (text.match(new RegExp(uuid, "g")) ?? []).some((id) => existsSync(recordPath(id)));
+    },
     requireFrozen(id: string, ...workerText: (string | undefined)[]): AcceptancePackage {
-      const record = status(id);
-      if (!record) throw new Error("unknown acceptance_package");
-      if (record.state !== "frozen") throw new Error("acceptance_package must be frozen");
-      const identifiers = [record.package_id, record.volume, ...record.base_check.runs[0].tests!.map(({ test }) => test)];
+      const frozen = frozenRecord(id);
+      if (!frozen) {
+        if (!status(id)) throw new Error("unknown acceptance_package");
+        throw new Error("acceptance_package must be frozen");
+      }
+      const identifiers = [frozen.package_id, frozen.volume, ...frozen.base_check.runs[0].tests!.map(({ test }) => test)];
       if (workerText.some((text) => identifiers.some((identifier) => identifier && containsToken(text, identifier)))) {
         throw new Error("Codex contract contains a private acceptance identifier");
       }
-      return { package_id: record.package_id, version: record.version };
+      return { package_id: frozen.package_id, version: frozen.version };
     },
     runJob(jobId: string, pkg: AcceptancePackage, phase: "patch" | "merge", target?: GateTarget): Promise<AcceptanceEvidence> {
-      const record = status(pkg.package_id);
+      const record = frozenRecord(pkg.package_id);
       if (record?.state !== "frozen" || record.version !== pkg.version) {
         return Promise.resolve(acceptanceUnavailable(pkg, "frozen package version unavailable"));
       }
