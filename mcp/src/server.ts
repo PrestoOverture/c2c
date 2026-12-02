@@ -140,7 +140,7 @@ codex_merge integrates isolated work; on conflict or failed checks, codex_rework
 Full formats: the c2c-workflow prompt.`;
 
 const server = new McpServer(
-  { name: "c2c-codex", version: "0.4.0" },
+  { name: "c2c-codex", version: "0.5.0" },
   { instructions: SERVER_INSTRUCTIONS },
 );
 const reasoningEffort = z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]);

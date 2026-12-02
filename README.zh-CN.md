@@ -73,6 +73,15 @@ Codex 恢复同一个线程（保留第一次尝试的全部上下文），只�
 - **可疑改动**：声明 `scope` 后，改了已有测试、改了范围外文件、新加了没归类的文件，都会被标出来。
 - 每个任务结束都会在 `outcomes.jsonl` 记一行：返工了几轮、哪项检查抓到了问题、花了多少 token。
 
+## 隐藏验收测试
+
+Codex 自己写的测试，只能说明代码做到了 Codex 理解的需求。验收包用另一种方式回答"新功能对不对"：测试由 Claude 在实现之前按合同写好，Codex 全程看不到。需要 Docker。
+
+- **编写与冻结**：Claude 在 repo 外准备一个 `run.sh`，每个测试往 `results.jsonl` 写一行（`new` 或 `keep`，结果为 `pass` / `fail` / `error`），然后调用 `codex_acceptance_freeze`。文件存进 Docker 卷。服务端在 base 上跑两遍：`keep` 必须全部通过，`new` 必须因断言失败，否则退回给 Claude。`new` 测试在 base 上失败、在补丁上通过，同时也证明了功能确实是这次改动带来的。
+- **把关**：给 `codex_implement` 传 `acceptance_package`。Codex 退出后，服务端在全新容器里用补丁跑一遍；任何测试失败、出错或缺失，evidence 都不通过。`codex_merge` 还会在合并后的代码上再跑一次。
+- **保持隐藏**：合同里出现包 ID 或测试名会被拒绝；Codex 执行了接触验收包的命令（`docker volume`、`docker cp`、包 ID 等），会被标记为 `package_exposed`。
+- **不设超时**：运行卡住时 watchdog 只报告，只有 `codex_acceptance_cancel` 能停止运行。包写错了用 `codex_acceptance_revise` 修，已完成的任务会自动重新验收，不用再开一轮 Codex。`codex_acceptance_probe`（可选）列出补丁里哪些部分没有任何测试证明。
+
 ## 并行任务：隔离与合并
 
 ![每个任务在独立工作区和分支里干活；改同一文件时提醒撞车；codex_merge 逐个合并，只收证据通过的，合并后再验证一次才更新目标分支；冲突则带着目标分支返工](./assets/isolation.zh-CN.svg)
@@ -93,6 +102,9 @@ Codex 恢复同一个线程（保留第一次尝试的全部上下文），只�
 | `codex_merge` | 把隔离任务合并到目标分支，或丢弃它。 |
 | `codex_estimate` | 开工前预估 prompt 大小和 token 成本。 |
 | `codex_config` | 查看 Codex 当前用的模型和配置。 |
+| `codex_acceptance_freeze` / `_status` | 冻结隐藏验收包，并在 base 上检查。 |
+| `codex_acceptance_revise` / `_cancel` | 修正写错的包；停止正在跑的验收。 |
+| `codex_acceptance_probe` | 可选：补丁里哪些改动块没有任何验收测试证明。 |
 
 每个参数和返回字段的完整说明，见服务端自动生成的 **[What Claude sees](https://github.com/PrestoOverture/c2c/blob/main/prompts/what-claude-sees.md)**（英文，与实际发给 Claude 的内容一致）。
 

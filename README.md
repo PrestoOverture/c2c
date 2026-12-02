@@ -73,6 +73,15 @@ Codex resumes the same thread (keeping all context from the first attempt) and f
 - **Suspicious changes**: declare `scope`, and edits to existing tests, changes outside scope, and unclassified new files are flagged.
 - Every finished job appends a line to `outcomes.jsonl`: rework rounds, which check caught what, tokens used.
 
+## Hidden Acceptance Tests
+
+Codex's own tests can only show the code does what Codex thought was asked. An acceptance package answers "is the new behaviour right?" with tests Claude writes from the contract before implementation, which Codex never sees. Needs Docker.
+
+- **Write and freeze**: Claude stages a `run.sh` (it writes one `results.jsonl` line per test: `new` or `keep`, `pass` / `fail` / `error`) outside the repo and calls `codex_acceptance_freeze`. The files go into a Docker volume. The server runs the package twice on the base: every `keep` test must pass and every `new` test must fail by assertion, otherwise the package goes back to Claude. A `new` test that fails on the base and passes on the patch is also the proof that this change is what produced the behaviour.
+- **Gate**: pass `acceptance_package` to `codex_implement`. After Codex exits, the server runs the package on the patch in a fresh container; any failing, erroring or missing test fails the evidence, and `codex_merge` runs it again on the merged tree.
+- **Kept hidden**: the package id and test names are refused in contracts, and Codex commands that reach for the package (`docker volume`, `docker cp`, the package id) are flagged as `package_exposed`.
+- **No timeout**: a watchdog reports a stalled run; only `codex_acceptance_cancel` stops one. A wrong package is fixed with `codex_acceptance_revise`, which re-checks finished jobs without another Codex turn. `codex_acceptance_probe` (opt-in) lists the parts of a passing patch no test proves.
+
 ## Parallel Jobs: Isolation and Merge
 
 ![Each job works in its own worktree and branch; overlapping files raise a warning; codex_merge merges one at a time, only with passing evidence, and verifies the merged tree before moving the target branch; conflicts go back for rework on the target](./assets/isolation.svg)
@@ -93,6 +102,9 @@ Codex resumes the same thread (keeping all context from the first attempt) and f
 | `codex_merge` | Merge an isolated job into its target branch, or discard it. |
 | `codex_estimate` | Estimate prompt size and token cost before starting. |
 | `codex_config` | Show the model and configuration Codex will use. |
+| `codex_acceptance_freeze` / `_status` | Freeze a hidden acceptance package and check it on the base. |
+| `codex_acceptance_revise` / `_cancel` | Fix a wrong package; stop a running acceptance run. |
+| `codex_acceptance_probe` | Opt-in: which hunks of a passing patch no acceptance test proves. |
 
 Every parameter and returned field is documented in the generated **[What Claude sees](https://github.com/PrestoOverture/c2c/blob/main/prompts/what-claude-sees.md)** (identical to what the server sends Claude).
 
