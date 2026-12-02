@@ -106,13 +106,6 @@ Codex 恢复同一个线程（保留第一次尝试的全部上下文），只�
 claude mcp add --scope user codex -- npx -y claude2codex
 ```
 
-> **注意：** npm 上的最新版本是 0.3.7，**还不包含**上面的"服务端证据"和"隔离与合并"。想用这些功能，请从源码运行（需要 [Bun](https://bun.sh)）：
->
-> ```sh
-> git clone https://github.com/PrestoOverture/c2c.git
-> cd c2c/mcp && bun install
-> claude mcp add --scope user codex -- bun "$PWD/src/server.ts"
-> ```
 
 **模型与推理强度。** c2c 沿用 Codex CLI 的配置（`~/.codex/config.toml`），自身不设默认值。用 `codex_config` 查看实际会用的模型；要覆盖，可在 MCP 的 `env` 里设 `CODEX_MODEL`，或给单个任务传 `reasoning_effort`。
 

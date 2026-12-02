@@ -106,13 +106,6 @@ Requires [Codex CLI](https://github.com/openai/codex) and Node.js 18+.
 claude mcp add --scope user codex -- npx -y claude2codex
 ```
 
-> **Note:** the latest npm release, 0.3.7, **does not yet include** server evidence or isolation and merge. To use them, run from source (requires [Bun](https://bun.sh)):
->
-> ```sh
-> git clone https://github.com/PrestoOverture/c2c.git
-> cd c2c/mcp && bun install
-> claude mcp add --scope user codex -- bun "$PWD/src/server.ts"
-> ```
 
 **Model & effort.** c2c uses your Codex CLI configuration (`~/.codex/config.toml`) and has no defaults of its own. `codex_config` shows what jobs will run with; to override, set `CODEX_MODEL` in the MCP server's `env` or pass `reasoning_effort` per job.
 

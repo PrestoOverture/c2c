@@ -127,7 +127,7 @@ Isolated: codex_merge verifies/integrates; cleanup=true. On conflict or verifica
 Full formats: the c2c-workflow prompt.`;
 
 const server = new McpServer(
-  { name: "c2c-codex", version: "0.3.7" },
+  { name: "c2c-codex", version: "0.4.0" },
   { instructions: SERVER_INSTRUCTIONS },
 );
 const reasoningEffort = z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]);
