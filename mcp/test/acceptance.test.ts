@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAcceptanceStore } from "../src/acceptance.ts";
+import { createAcceptanceStore, type AcceptanceProbe } from "../src/acceptance.ts";
+import { committedProbePatch, prepareProbe } from "../src/acceptance-probe.ts";
 import type { ContainerEngine, ContainerRun } from "../src/runner.ts";
 
 const roots: string[] = [];
@@ -151,6 +152,55 @@ test("freezes two base failures and passing keep tests, persisting only metadata
     expect(stored).not.toContain(secret);
   }
   expect(createAcceptanceStore(f.metadata, f.engine).status(started.package_id)?.state).toBe("frozen");
+});
+
+test("records expected test names by outcome when reversing individual hunks", async () => {
+  const baseResults = novel("fail") + kept("pass");
+  const passing = novel("pass") + kept("pass");
+  const detail = "private assertion detail";
+  const assertion = JSON.stringify({ test: "feature", kind: "new", outcome: "fail", detail }) + "\n";
+  const unexpected = JSON.stringify({ test: "unexpected", kind: "keep", outcome: "fail" }) + "\n";
+  const f = fixture(new FakeEngine([
+    baseResults, baseResults, passing, assertion + kept("pass"), novel("error") + kept("error") + unexpected,
+    novel("pass"), passing,
+  ]));
+  const files = ["a-assertion.js", "b-error.js", "c-missing.js", "d-unused.js", "e-skipped.js"];
+  writeFileSync(join(f.repo, "tracked"), "base");
+  for (const file of files) writeFileSync(join(f.repo, file), "export const value = 1;\n");
+  writeFileSync(join(f.repo, "notes.md"), "Feature notes\n");
+  f.git("add", ".");
+  f.git("-c", "user.name=Acceptance Test", "-c", "user.email=test@example.com", "commit", "-qm", "patch");
+  const commit = f.git("rev-parse", "HEAD");
+  const base = f.input.base_commit;
+  const { package_id, version } = await f.store.freeze(f.input);
+  expect((await done(f.store, package_id)).state).toBe("frozen");
+  const target = { repo: f.repo, base_commit: base, commit };
+  const evidence = await f.store.runJob("job", { package_id, version }, "patch", target);
+  expect(evidence.passed).toBe(true);
+
+  const reversed: string[][] = [];
+  f.engine.beforeTest = async (run) => {
+    reversed.push(files.filter((file) => !existsSync(join(run.snapshot, file))));
+  };
+  const completed = Promise.withResolvers<AcceptanceProbe>();
+  await f.store.startProbe("job", evidence, 4, async () => {
+    const raw = await committedProbePatch(f.repo, base, commit);
+    return { ...prepareProbe(raw, [], {}), repo: f.repo, base };
+  }, completed.resolve);
+  const result = await completed.promise;
+  expect(reversed).toEqual(files.slice(0, 4).map((file) => [file]));
+  expect(result.hunks).toMatchObject([
+    { file: files[0], status: "proven", failed: ["feature"], errors: [], missing: [] },
+    { file: files[1], status: "proven", failed: [], errors: ["feature", "regression"], missing: [] },
+    { file: files[2], status: "infra_error", infra_error: "missing tests", failed: [], errors: [], missing: ["regression"] },
+    { file: files[3], status: "unproven", failed: [], errors: [], missing: [] },
+    { file: files[4], status: "not_run" },
+  ]);
+  expect(result.comment_only).toMatchObject([{ file: "notes.md", status: "not_run", comment_only: true }]);
+  for (const hunk of [result.hunks[4], ...result.comment_only]) {
+    for (const key of ["failed", "errors", "missing"]) expect(hunk).not.toHaveProperty(key);
+  }
+  expect(JSON.stringify(result)).not.toContain(detail);
 });
 
 test("reports stalls without stopping and clears them on file growth and command output", async () => {
