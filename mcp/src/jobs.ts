@@ -9,7 +9,7 @@ import { CodexAppServer, type Json } from "./codex-client.ts";
 import { parseHandoff, type Handoff } from "./contracts.ts";
 import { writeLog } from "./log.ts";
 import { createJobStore, defaultStateDir } from "./store.ts";
-import { checkoutSnapshot, collectEvidence, git, patchAcceptanceTarget, type Evidence } from "./evidence.ts";
+import { checkoutSnapshot, collectEvidence, collectFalsification, git, patchAcceptanceTarget, type Evidence } from "./evidence.ts";
 import { appendMergeOutcome, appendOutcome, appendRevisionOutcome } from "./outcomes.ts";
 import { commitIsolatedWork, isolatedMergeHead, prepareIsolation, syncIsolationTarget, unresolvedSyncFiles, validateIsolation, type Isolation, type TargetSync } from "./isolation.ts";
 import { mergeIsolatedWork, type MergeResult } from "./merge.ts";
@@ -666,7 +666,10 @@ async function revisionTarget(job: Job, base: string, packageRepo: string, captu
     const source = await realpath(cwd).catch(() => undefined);
     if (source) {
       const repo = (await git(source, ["rev-parse", "--show-toplevel"])).replace(/\n$/, "");
-      return patchAcceptanceTarget(repo, base, (snapshot) => capture(snapshot, job.cwd ?? source));
+      return {
+        ...patchAcceptanceTarget(repo, base, (snapshot) => capture(snapshot, job.cwd ?? source)),
+        subdir: jobSubdir ?? relative(repo, source),
+      };
     }
   }
   // Older records may only have the merge commit, whose second parent is the job tip.
@@ -678,7 +681,7 @@ async function revisionTarget(job: Job, base: string, packageRepo: string, captu
   }
   if (!committed) return;
   const { repo, commit } = committed;
-  return { repo, commit, base_commit: base, populate: async (snapshot: string) => {
+  return { repo, commit, base_commit: base, subdir: jobSubdir ?? "", populate: async (snapshot: string) => {
     await checkoutSnapshot(repo, snapshot, commit);
     await capture(snapshot, join(snapshot, jobSubdir ?? ""));
   } };
@@ -709,7 +712,7 @@ export function probeJob(job: Job, acceptance: AcceptanceStore, options: ProbeOp
   });
 }
 
-async function refreshAcceptance(job: Job, acceptance: AcceptanceStore) {
+async function refreshAcceptance(job: Job, acceptance: AcceptanceStore, timeoutMs?: number) {
   const previous = job.acceptancePackage;
   const record = previous && acceptance.frozenRecord(previous.package_id);
   if (!previous || !record || record.version <= previous.version) return;
@@ -720,7 +723,7 @@ async function refreshAcceptance(job: Job, acceptance: AcceptanceStore) {
     captured = await captureAcceptancePatch(job, snapshot, cwd, base);
   }).catch(() => undefined);
   const result = await acceptance.runJob(job.id, pkg, "patch", target);
-  if (acceptance.frozenRecord(pkg.package_id)?.version !== pkg.version) return refreshAcceptance(job, acceptance);
+  if (acceptance.frozenRecord(pkg.package_id)?.version !== pkg.version) return refreshAcceptance(job, acceptance, timeoutMs);
 
   const evidence: Evidence = job.evidence ?? {
     environment: target ? "worktree" : "in_place", base_commit: target ? base : null, passed: false,
@@ -728,11 +731,19 @@ async function refreshAcceptance(job: Job, acceptance: AcceptanceStore) {
   };
   const passed = result.passed && !evidence.error && !job.sync?.unresolved.length &&
     [...evidence.setup, ...evidence.commands].every(({ exit_code, timed_out }) => exit_code === 0 && !timed_out);
-  const falsification = passed && evidence.falsification.skipped_reason === "evidence failed"
-    ? { ...evidence.falsification, skipped_reason: job.verify_commands?.length ? "not run during acceptance revision" : "no verify_commands" }
-    : evidence.falsification;
+  let falsification = evidence.falsification;
+  // Older jobs could skip falsification solely because acceptance failed.
+  if (passed && target && !falsification.ran &&
+      (falsification.skipped_reason === "evidence failed" || falsification.skipped_reason === "not run during acceptance revision")) {
+    const { setup_commands, verify_commands, test_paths } = job;
+    falsification = await collectFalsification({ setup_commands, verify_commands, test_paths, timeoutMs }, {
+      repo: target.repo, subdir: target.subdir, base, commit: target.commit,
+    }, evidence.changes);
+    if (acceptance.frozenRecord(pkg.package_id)?.version !== pkg.version) return refreshAcceptance(job, acceptance, timeoutMs);
+  }
   job.evidence = { ...evidence, acceptance: result, passed, falsification };
   job.acceptancePackage = pkg;
+  log(job, "verify", `acceptance revision v${pkg.version}: verification ${passed ? "passed" : "failed"}`);
   saveAcceptancePatch(job, captured);
   store.save(job);
   appendRevisionOutcome(pkg, record.reason!, job);
@@ -824,7 +835,7 @@ async function runJob(job: Job, opts: StartJobOptions) {
         ]);
         job.acceptanceSnapshot = { repo: repo.replace(/\n$/, ""), commit: commit.trim() };
       }
-      if (job.acceptancePackage && opts.acceptanceStore) await refreshAcceptance(job, opts.acceptanceStore);
+      if (job.acceptancePackage && opts.acceptanceStore) await refreshAcceptance(job, opts.acceptanceStore, opts.config.verifyTimeoutMs);
       finish(job, "done");
       return;
     }
@@ -1248,11 +1259,11 @@ async function runAttempt(job: Job, opts: StartJobOptions, timeoutMs: number): P
 let mergeTail: Promise<unknown> = Promise.resolve();
 const mergingWorktrees = new Set<string>();
 
-export function recheckRevisedJobs(acceptance: AcceptanceStore, packageId?: string) {
+export function recheckRevisedJobs(acceptance: AcceptanceStore, packageId?: string, timeoutMs?: number) {
   const attempt = mergeTail.then(async () => {
     for (const job of listJobs()) {
       if (job.state === "done" && job.acceptancePackage && (!packageId || job.acceptancePackage.package_id === packageId)) {
-        await refreshAcceptance(job, acceptance);
+        await refreshAcceptance(job, acceptance, timeoutMs);
       }
     }
   });
@@ -1285,7 +1296,7 @@ export function mergeJob(id: string, options: {
       if (!options.discard && job.state !== "done") throw new Error(`latest job ${job.id} is ${job.state}, not done`);
       if (lineage.some((item) => !["done", "error", "timeout"].includes(item.state))) throw new Error("worktree has an active or pending job");
       mergingWorktrees.add(path);
-      if (!options.discard && job.acceptancePackage && options.acceptanceStore) await refreshAcceptance(job, options.acceptanceStore);
+      if (!options.discard && job.acceptancePackage && options.acceptanceStore) await refreshAcceptance(job, options.acceptanceStore, options.timeoutMs);
       if (!options.discard && (job.evidence?.passed !== true || (!job.verify_commands?.length && !job.acceptancePackage))) {
         throw new Error(job.acceptancePackage ? "merge requires passing server evidence" : "merge requires passing server evidence and verify_commands");
       }
@@ -1298,6 +1309,14 @@ export function mergeJob(id: string, options: {
       if (path) mergingWorktrees.delete(path);
     }
     job.merge = result;
+    if (result.cleaned_up) {
+      for (const item of lineage) {
+        if (item.isolation) {
+          item.isolation.removed = true;
+          if (item !== job) store.save(item);
+        }
+      }
+    }
     store.save(job);
     appendMergeOutcome(job, result);
     return result;

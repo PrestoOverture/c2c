@@ -119,7 +119,12 @@ test("captures uncommitted worker output after evidence; merges, updates source,
   expect(git(repo, "ls-tree", "-r", "--name-only", "HEAD")).not.toContain("ignored.txt");
   expect(existsSync(tree)).toBe(false);
   expect(git(repo, "branch", "--list", status.isolation.branch)).toBe("");
-  expect((await call(client, "codex_result", { job_id: rework.job_id })).merge).toEqual(merged);
+  for (const job of [status, latest]) {
+    expect((await call(client, "codex_status", { job_id: job.job_id })).isolation).toEqual({ ...job.isolation, removed: true });
+  }
+  expect(await call(client, "codex_result", { job_id: rework.job_id })).toMatchObject({
+    merge: merged, isolation: { ...latest.isolation, removed: true },
+  });
   expect(outcomes(state).filter((o) => o.kind === "merge")).toHaveLength(1);
   expect(outcomes(state).at(-1)).toMatchObject({ kind: "merge", job_id: rework.job_id, merge: { status: "merged" } });
   expect(outcomes(state).at(-1).evidence).not.toHaveProperty("commands");
@@ -262,7 +267,9 @@ test("discard removes branch/worktree without changing target and rejects rework
     expect(rejected.isError).toBe(true);
     expect(rejected.data.error).toContain("isolated worktree no longer exists");
   }
-  expect((await call(client, "codex_result", { job_id: first.job_id })).merge).toEqual(result);
+  expect(await call(client, "codex_result", { job_id: first.job_id })).toMatchObject({
+    merge: result, isolation: { ...status.isolation, removed: true },
+  });
 });
 
 test("discard drops work whose evidence failed, but not while a rework is running", async () => {

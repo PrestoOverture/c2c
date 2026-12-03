@@ -114,6 +114,8 @@ function runCommand(command: string, cwd: string, timeoutMs: number): Promise<Co
 const succeeded = (result: CommandEvidence) => result.exit_code === 0 && !result.timed_out;
 const names = (output: string) => output.split("\0").filter(Boolean);
 const pathspecs = (paths: string[]) => paths.map((path) => `:(glob)${path}`);
+// A blank pathspec matches every file, silently classifying the whole tree as tests.
+const patterns = (paths?: string[]) => paths?.filter((path) => path.trim() !== "");
 
 // Ask git from the job cwd so globs are cwd-relative. --full-name keeps all
 // reported paths repo-root relative, including deleted and untracked files.
@@ -190,7 +192,7 @@ export function patchAcceptanceTarget(repo: string, base: string, afterPopulate?
   };
 }
 
-export async function runChecks(opts: EvidenceOptions, cwd: string, label = "") {
+export async function runChecks(opts: Omit<EvidenceOptions, "cwd">, cwd: string, label = "") {
   const setup: CommandEvidence[] = [];
   const commands: CommandEvidence[] = [];
   const timeout = opts.timeoutMs ?? 600_000;
@@ -207,11 +209,67 @@ export async function runChecks(opts: EvidenceOptions, cwd: string, label = "") 
   return { setup, commands, passed: commands.every(succeeded) };
 }
 
+interface FalsificationSource {
+  repo: string;
+  subdir: string;
+  base: string;
+  commit?: string;
+}
+
+export async function collectFalsification(
+  opts: Omit<EvidenceOptions, "cwd">, source: FalsificationSource | undefined, changes?: ChangeEvidence, classificationError?: string,
+): Promise<FalsificationEvidence> {
+  const result: FalsificationEvidence = { ran: false, setup: [], commands: [], unfalsified: [] };
+  const testPaths = patterns(opts.test_paths);
+  if (!opts.verify_commands?.length) return { ...result, skipped_reason: "no verify_commands" };
+  if (!source) return { ...result, skipped_reason: "non-git cwd (not a worktree)" };
+  if (classificationError) return { ...result, skipped_reason: `change classification failed: ${classificationError}` };
+  if (!testPaths?.length) return { ...result, skipped_reason: "no test_paths" };
+  if (!changes?.files.some((f) => f.class === "production")) {
+    return { ...result, skipped_reason: "no production changes (only test files changed or no changes)" };
+  }
+
+  const { repo, subdir, base, commit } = source;
+  let temp: string | undefined;
+  const worktrees: string[] = [];
+  try {
+    temp = await mkdtemp(join(tmpdir(), "c2c-evidence-"));
+    let sourceTree = repo;
+    if (commit) {
+      sourceTree = join(temp, "source");
+      worktrees.push(sourceTree);
+      await checkoutSnapshot(repo, sourceTree, commit);
+    }
+    const reverted = join(temp, "reverted");
+    worktrees.push(reverted);
+    await populateSnapshot(sourceTree, join(sourceTree, subdir), reverted, base, testPaths);
+    const checks = await runChecks(opts, join(reverted, subdir), "falsification: ");
+    result.setup = checks.setup;
+    if (checks.setup.some((check) => !succeeded(check))) {
+      result.skipped_reason = "setup failed in reverted snapshot";
+    } else {
+      result.ran = true;
+      result.commands = checks.commands.map((check) => ({ ...check, still_passes: succeeded(check) }));
+      result.unfalsified = result.commands.filter((check) => check.still_passes).map((check) => check.command);
+    }
+  } catch (error) {
+    result.skipped_reason = `falsification snapshot failed: ${String(error)}`;
+  } finally {
+    const clean = async (action: () => Promise<unknown>) => {
+      try { await action(); } catch (error) {
+        result.skipped_reason = `falsification cleanup failed: ${String(error)}`;
+      }
+    };
+    for (const worktree of worktrees.reverse()) await clean(() => removeSnapshot(repo, worktree));
+    if (temp) await clean(() => rm(temp!, { recursive: true, force: true }));
+    if (worktrees.length) await clean(() => git(repo, ["worktree", "prune"]));
+  }
+  return result;
+}
+
 /** Run caller-supplied checks, without consulting the worker's output or handoff. */
 export async function collectEvidence(input: EvidenceOptions): Promise<Evidence | null> {
   if (!input.verify_commands?.length && !input.acceptance) return null;
-  // A blank pathspec matches every file; it would silently classify the whole tree as tests.
-  const patterns = (paths?: string[]) => paths?.filter((path) => path.trim() !== "");
   const opts = { ...input, setup_commands: input.verify_commands?.length ? input.setup_commands : undefined,
     test_paths: patterns(input.test_paths), scope: patterns(input.scope) };
   let classificationError: string | undefined;
@@ -221,7 +279,7 @@ export async function collectEvidence(input: EvidenceOptions): Promise<Evidence 
   };
   let repo: string | undefined;
   let temp: string | undefined;
-  const worktrees: string[] = [];
+  let worktree: string | undefined;
   const fail = (error: unknown) => {
     evidence.passed = false;
     const message = error instanceof Error ? error.message : String(error);
@@ -246,13 +304,16 @@ export async function collectEvidence(input: EvidenceOptions): Promise<Evidence 
       }
       if (opts.verify_commands?.length) {
         temp = await mkdtemp(join(tmpdir(), "c2c-evidence-"));
-        const worktree = join(temp, "snapshot");
-        worktrees.push(worktree);
+        worktree = join(temp, "snapshot");
         await populateSnapshot(repo, sourceCwd, worktree, evidence.base_commit);
         cwd = join(worktree, relative(repo, sourceCwd));
       }
     }
     Object.assign(evidence, await runChecks(opts, cwd));
+    if (evidence.passed) {
+      const source = repo && evidence.base_commit ? { repo, subdir: relative(repo, sourceCwd), base: evidence.base_commit } : undefined;
+      evidence.falsification = await collectFalsification(opts, source, evidence.changes, classificationError);
+    }
     if (evidence.passed && opts.acceptance) {
       const base = evidence.base_commit;
       const sourceRepo = repo;
@@ -261,48 +322,19 @@ export async function collectEvidence(input: EvidenceOptions): Promise<Evidence 
       ) : undefined);
       evidence.passed = evidence.acceptance.passed;
     }
-    const falsification = evidence.falsification;
-    if (!evidence.passed) falsification.skipped_reason = "evidence failed";
-    else if (!opts.verify_commands?.length) falsification.skipped_reason = "no verify_commands";
-    else if (!repo) falsification.skipped_reason = "non-git cwd (not a worktree)";
-    else if (classificationError) falsification.skipped_reason = `change classification failed: ${classificationError}`;
-    else if (!opts.test_paths?.length) falsification.skipped_reason = "no test_paths";
-    else if (!evidence.changes?.files.some((f) => f.class === "production")) {
-      falsification.skipped_reason = "no production changes (only test files changed or no changes)";
-    } else {
-      const reverted = join(temp!, "reverted");
-      worktrees.push(reverted);
-      try {
-        await populateSnapshot(repo, sourceCwd, reverted, evidence.base_commit!, opts.test_paths);
-        const checks = await runChecks(opts, join(reverted, relative(repo, sourceCwd)), "falsification: ");
-        falsification.setup = checks.setup;
-        if (checks.setup.some((result) => !succeeded(result))) {
-          falsification.skipped_reason = "setup failed in reverted snapshot";
-        } else {
-          falsification.ran = true; // ran = the verify commands actually ran against reverted production code
-          falsification.commands = checks.commands.map((result) => ({ ...result, still_passes: succeeded(result) }));
-          falsification.unfalsified = falsification.commands.filter((result) => result.still_passes).map((result) => result.command);
-        }
-      } catch (error) {
-        falsification.skipped_reason = `falsification snapshot failed: ${String(error)}`;
-      }
-    }
   } catch (error) {
     fail(error);
   } finally {
-    for (const worktree of worktrees.reverse()) {
-      try { await removeSnapshot(repo!, worktree); } catch (error) {
-        if (worktree === join(temp!, "reverted")) evidence.falsification.skipped_reason = `falsification cleanup failed: ${String(error)}`;
-        else fail(error);
-      }
+    if (worktree) {
+      try { await removeSnapshot(repo!, worktree); } catch (error) { fail(error); }
     }
     if (temp) {
       try { await rm(temp, { recursive: true, force: true }); } catch (error) { fail(error); }
     }
-    if (repo && worktrees.length) {
+    if (repo && worktree) {
       try { await git(repo, ["worktree", "prune"]); } catch (error) { fail(error); }
     }
   }
-  if (!evidence.falsification.ran && !evidence.passed) evidence.falsification.skipped_reason = "evidence failed";
+  if (!evidence.falsification.ran && !evidence.passed) evidence.falsification.skipped_reason ??= "evidence failed";
   return evidence;
 }
