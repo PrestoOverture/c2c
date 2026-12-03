@@ -587,7 +587,7 @@ export function createAcceptanceStore(
       const done = ready.then(async (result) => {
         probes.get(jobId)!.result = result;
         const { blocks, patch, repo, base } = await prepared;
-        const expected = evidence.patch.tests.map(({ test }) => test);
+        const expected = new Set(evidence.patch.tests.map(({ test }) => test));
         for (const { hunk, reverse } of blocks.slice(0, max_runs)) {
           if (controller.signal.aborted) break;
           const { report, cleanup_failed } = await runPackage(record, {
@@ -598,12 +598,16 @@ export function createAcceptanceStore(
           }, { repo, base_commit: base });
           const tests = report.tests ?? [];
           const seen = new Set(tests.map(({ test }) => test));
+          const expectedResults = tests.filter(({ test }) => expected.has(test));
+          hunk.failed = expectedResults.filter(({ outcome }) => outcome === "fail").map(({ test }) => test);
+          hunk.errors = expectedResults.filter(({ outcome }) => outcome === "error").map(({ test }) => test);
+          hunk.missing = [...expected].filter((test) => !seen.has(test));
           if (report.infra_error) {
             hunk.status = "infra_error";
             hunk.infra_error = report.infra_error;
           } else if (tests.some(({ outcome }) => outcome !== "pass")) {
             hunk.status = "proven";
-          } else if (expected.every((test) => seen.has(test))) {
+          } else if (!hunk.missing.length) {
             hunk.status = "unproven";
           } else {
             hunk.status = "infra_error";

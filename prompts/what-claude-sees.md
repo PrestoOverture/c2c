@@ -7,7 +7,7 @@ Everything the c2c MCP server puts in front of Claude Code, verbatim. Read this 
 | Layer | When Claude sees it | Size |
 |---|---|---|
 | [Server instructions](#1-server-instructions) | Automatically, injected into the system prompt on connect | 978 chars |
-| [`c2c-workflow` Prompt](#2-the-c2c-workflow-prompt) | Only when the user runs `/mcp__<server>__c2c-workflow` | 4847 chars |
+| [`c2c-workflow` Prompt](#2-the-c2c-workflow-prompt) | Only when the user runs `/mcp__<server>__c2c-workflow` | 4975 chars |
 | [Tool descriptions](#3-tool-descriptions) | Automatically, as tool definitions | 12 tools |
 
 ## 1. Server instructions
@@ -41,7 +41,7 @@ You are the **architect and reviewer**. Codex is the **implementer**. You draft 
 6. **You review** — read evidence first in `codex_result`, including `evidence.acceptance` and the `package_exposed` flag with any matching items. Then read the handoff and check advisory `scope_overlap` for planned/changed files shared with other unmerged isolated jobs. Review judges intent (see Review below).
 7. **User approves** your findings.
 
-After acceptance passes, optionally call `codex_acceptance_probe` and review the `unproven` hunks in `acceptance_probe`.
+After acceptance passes, optionally call `codex_acceptance_probe` and review the `unproven` hunks in `acceptance_probe`. Use `failed` as evidence of behavior coverage. Treat `errors` alone as weak evidence, such as a crash after removing an import.
 
 If the implementation fails review, draft a **Delta Contract** describing the failing behavior in contract terms. Never quote the package. Call `codex_rework` with the same `job_id` and return to polling. If the package is wrong, use `codex_acceptance_revise` with corrected staging and a reason. After it freezes, check the updated job evidence.
 
@@ -184,7 +184,7 @@ Read package metadata, its current step, and the base-check report with per-run 
 
 ### `codex_acceptance_probe`
 
-Start an advisory probe for a done job with passing acceptance evidence. List production hunks and run the frozen package on the patch with one hunk reversed per Docker run. Comment and documentation hunks are listed separately. Poll acceptance_probe in codex_status or codex_result for progress and findings.
+Start an advisory probe for a done job with passing acceptance evidence. List production hunks and run the frozen package on the patch with one hunk reversed per Docker run. Comment and documentation hunks are listed separately. Poll acceptance_probe in codex_status or codex_result for progress and findings. Each run hunk lists expected tests in failed (assertion failures), errors (test errors), and missing (absent results). Use failed as evidence of behavior coverage. Treat errors alone as weak evidence, such as a crash after removing an import.
 
 - `job_id` — Job id with passing acceptance evidence.
 - `hunks` (optional) — Zero-based indices to probe in patch order. Omit to list and probe all production hunks. Indices include separately listed comment and documentation hunks.
@@ -199,12 +199,12 @@ Stop the active acceptance run on its owning server and record infra_error "canc
 
 ### `codex_status`
 
-Status of a blocked, queued, running, or finished Codex job: dependency, state, queue position, thread id, parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. Active acceptance runs expose step and stalled. Advisory probe findings appear in acceptance_probe. The package_exposed flag and package_exposure_items report matching worker activity. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note. After cleanup or discard, isolation.removed is true and the path and branch are retained for history. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure.
+Status of a blocked, queued, running, or finished Codex job: dependency, state, queue position, thread id, parent_job_id, root_job_id, rework_round, goal state (status/tokens), turn count, server verification evidence, and a tail of the activity transcript. Active acceptance runs expose step and stalled. Advisory probe findings appear in acceptance_probe. Each run hunk lists expected tests in failed (assertion failures), errors (test errors), and missing (absent results). Use failed as evidence of behavior coverage. Treat errors alone as weak evidence, such as a crash after removing an import. The package_exposed flag and package_exposure_items report matching worker activity. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note. After cleanup or discard, isolation.removed is true and the path and branch are retained for history. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure.
 
 - `job_id` — Job id returned by codex_implement or codex_rework.
 
 ### `codex_result`
 
-Final result of a finished job: Codex's final message, the parsed structured handoff (Changed Files / Validation / Success Conditions / Risks & Deviations — a missing section is itself a review failure), server verification evidence (including falsification.unfalsified and changes.tests_modified / out_of_scope / new_unclassified), and final goal state. Read evidence first for mechanical pass/fail, including evidence.acceptance when present; review judges intent and constraints. Advisory probe findings appear in acceptance_probe. Read package_exposed and package_exposure_items for matching worker activity. Includes parent_job_id, root_job_id and rework_round. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note. After cleanup or discard, isolation.removed is true and the path and branch are retained for history. Evidence includes committed branch changes against the isolation base. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure. Errors if the job is not finished.
+Final result of a finished job: Codex's final message, the parsed structured handoff (Changed Files / Validation / Success Conditions / Risks & Deviations — a missing section is itself a review failure), server verification evidence (including falsification.unfalsified and changes.tests_modified / out_of_scope / new_unclassified), and final goal state. Read evidence first for mechanical pass/fail, including evidence.acceptance when present; review judges intent and constraints. Advisory probe findings appear in acceptance_probe. Each run hunk lists expected tests in failed (assertion failures), errors (test errors), and missing (absent results). Use failed as evidence of behavior coverage. Treat errors alone as weak evidence, such as a crash after removing an import. Read package_exposed and package_exposure_items for matching worker activity. Includes parent_job_id, root_job_id and rework_round. Opt-in isolation metadata includes mode, worktree_path, branch, base_commit, target_branch, source_dirty and note. After cleanup or discard, isolation.removed is true and the path and branch are retained for history. Evidence includes committed branch changes against the isolation base. Includes the latest merge attempt and sync (target_branch, target_commit, status, files, unresolved) when present. Worktree jobs include advisory scope_overlap for planned/changed files shared with unmerged jobs in the same repository, with scope_overlap_error on failure. Errors if the job is not finished.
 
 - `job_id` — Job id returned by codex_implement or codex_rework.

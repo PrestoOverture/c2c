@@ -7,6 +7,10 @@ export interface ProbeHunk {
   line_end: number;
   comment_only: boolean;
   status: "proven" | "unproven" | "infra_error" | "not_run";
+  // Populated only for hunks that ran.
+  failed?: string[];
+  errors?: string[];
+  missing?: string[];
   infra_error?: string;
 }
 
