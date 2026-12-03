@@ -431,7 +431,8 @@ test("keeps the active package through rejection and reruns every done job after
       const { job_id } = await call(client!, "codex_implement", submitGate(f, package_id, name, { isolation: "worktree", ...extra }));
       return waitForJob(client!, job_id);
     };
-    const first = await submit("wrong");
+    const command = "test -f wrong.txt";
+    const first = await submit("wrong", { verify_commands: [command], test_paths: ["tests/**"] });
     expect(first.evidence).toMatchObject({ passed: false, acceptance: { version: 1, patch: { failed: [newTest] } } });
 
     const invalidSource = await client.callTool({ name: "codex_acceptance_revise", arguments: {
@@ -472,6 +473,13 @@ test("keeps the active package through rejection and reruns every done job after
     for (const path of paths) writeFileSync(join(path, "last-edit"), "post-job patch");
     const treeState = () => paths.map((cwd) => execFileSync("git", ["status", "--porcelain=v2", "--branch"], { cwd, encoding: "utf8" }));
     const before = treeState();
+    // Simulate a job saved when an acceptance failure still suppressed falsification.
+    await client.close();
+    const jobPath = join(f.root, "jobs", `${first.job_id}.json`);
+    const saved = JSON.parse(readFileSync(jobPath, "utf8"));
+    saved.evidence.falsification = { ran: false, skipped_reason: "evidence failed", setup: [], commands: [], unfalsified: [] };
+    writeFileSync(jobPath, JSON.stringify(saved));
+    client = await connect(f, { ...env, C2C_DOCKER_BIN: bin });
     writeFileSync(join(f.input.cwd, "moved-head"), "must not be on original base");
     f.commit("move main after freeze");
     writeFileSync(join(f.input.source_dir, "run.sh"), gatePackage.replace(
@@ -488,6 +496,13 @@ test("keeps the active package through rejection and reruns every done job after
       expect(result).toMatchObject({
         turns: job.turns, thread_id: job.thread_id, state: "done", acceptance_version: 2,
         evidence: { passed: index === 0, acceptance: { version: 2, passed: index !== 1 } },
+      });
+      if (index === 0) expect(result.evidence.falsification).toMatchObject({
+        ran: true, commands: [{ command, exit_code: 1, still_passes: false }], unfalsified: [],
+      });
+      if (index === 2) expect(result.evidence.falsification.ran).toBe(false);
+      expect(result.transcript_tail.at(-1)).toMatchObject({
+        kind: "verify", detail: `acceptance revision v2: verification ${index === 0 ? "passed" : "failed"}`,
       });
       expect(results()).toContainEqual(expect.objectContaining({
         job_id: job.job_id, kind: "acceptance_revision", package_id, version: 2, reason,
@@ -602,9 +617,11 @@ test("MCP evidence gates frozen tests and keeps acceptance identifiers out of wo
       ["good", { failed: [], errors: [], missing: [] }],
     ] as const) {
       const passing = name === "good";
+      const readsBase = "grep -q base tracked";
+      const needsFix = "test -f wrong.txt && touch good.txt";
       const { job_id } = await call(client, "codex_implement", submitGate(f, package_id, name, {
         isolation: "worktree",
-        ...(name === "wrong" ? { verify_commands: ["test -f wrong.txt && touch good.txt"] } : {}),
+        ...(name === "wrong" ? { verify_commands: [readsBase, needsFix], test_paths: ["tests/**"] } : {}),
       }));
       const { evidence } = await waitForJob(client, job_id);
       expect(evidence).toMatchObject({
@@ -615,6 +632,13 @@ test("MCP evidence gates frozen tests and keeps acceptance identifiers out of wo
       });
       expect(evidence.acceptance).not.toHaveProperty("overlap");
       expect(evidence.acceptance).not.toHaveProperty("base_regressions");
+      if (name === "wrong") {
+        expect(evidence.commands.map(({ exit_code }: { exit_code: number }) => exit_code)).toEqual([0, 0]);
+        expect(evidence.falsification).toMatchObject({
+          ran: true, commands: [{ command: readsBase, still_passes: true }, { command: needsFix, still_passes: false }],
+          unfalsified: [readsBase],
+        });
+      }
       const outcome = jsonLines(join(f.root, "jobs", "outcomes.jsonl")).find((row) => row.job_id === job_id);
       expect(outcome.acceptance_version).toBe(1);
       expect(outcome.caught_by.includes("acceptance")).toBe(!passing);
@@ -1006,11 +1030,15 @@ test.skipIf(process.env.C2C_LIVE_DOCKER !== "1")("gates patches and corrects a w
       .toEqual({ package_id, version: 2, state: "checking" });
     rmSync(f.input.source_dir, { recursive: true });
     expect(await done(client, package_id)).toMatchObject({ state: "frozen", version: 2, reason });
-    expect(await waitForRevision(client, jobs[0], 2)).toMatchObject({
+    const corrected = await waitForRevision(client, jobs[0], 2);
+    expect(corrected).toMatchObject({
       evidence: { passed: true, acceptance: { digest_ok: true, patch: { failed: [], errors: [], missing: [] } } },
       state: "done", turns: 1, acceptance_version: 2,
     });
-    expect(await waitForRevision(client, jobs[1], 2)).toMatchObject({ evidence: { passed: false, acceptance: { version: 2 } } });
+    const rejected = await waitForRevision(client, jobs[1], 2);
+    expect(rejected).toMatchObject({ evidence: { passed: false, acceptance: { version: 2 } } });
+    expect(corrected.transcript_tail.at(-1)).toMatchObject({ kind: "verify", detail: "acceptance revision v2: verification passed" });
+    expect(rejected.transcript_tail.at(-1)).toMatchObject({ kind: "verify", detail: "acceptance revision v2: verification failed" });
     expect(jsonLines(env.MOCK_PROMPT_FILE)).toEqual(prompts);
   } finally {
     try {

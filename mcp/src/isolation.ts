@@ -14,6 +14,7 @@ export interface Isolation {
   target_branch: string | null;
   source_dirty: boolean;
   note: string | null;
+  removed?: true;
 }
 
 const exec = promisify(execFile);
