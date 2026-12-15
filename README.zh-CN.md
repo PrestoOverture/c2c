@@ -1,12 +1,12 @@
 # claude2codex
 
-一个让 Claude Code 通过结构化契约将实现工作委派给 OpenAI Codex 的 MCP 服务器。Codex 说"做完了"不算数，服务端自己重跑验证，拿证据说话。
+一个让 Claude Code 通过结构化契约将实现工作委派给 OpenAI Codex 的 MCP 服务器。Codex 说"做完了"不算数，服务端自己重跑验证，再用 Codex 看不到的隐藏测试把关，拿证据说话。
 
 *[English](./README.md)*
 
 ## 演示
 
-完整的workflow实践过程：Claude 起草 Goal Contract，`codex_estimate` 预估成本，Codex 在 goal loop 下自主实现（`codex_status` 实时流式进度），最后 Claude 独立复核 handoff。
+完整的workflow实践过程：Claude 起草 Goal Contract 并预估成本，Codex 自主实现、实时回报进度，最后 Claude 独立复核 handoff。
 
 ![c2c 演示 — 完整的 Claude→Codex 契约往返](./demo/demo.gif)
 
@@ -66,30 +66,30 @@ Codex 恢复同一个线程（保留第一次尝试的全部上下文），只�
 
 ## 服务端证据：不信一面之词
 
+验证回答两个问题：旧的还好吗？新的对吗？
+
 ![Codex 交接后，服务端在干净快照里重跑验证命令，再撤掉实现重跑一次检查测试是否有效，并标记改了测试或越界的文件；Claude 先看证据再审查](./assets/evidence.zh-CN.svg)
 
-- **重跑验证**：传入 `verify_commands`，Codex 退出后服务端在一份干净的临时副本里自己跑一遍。通过与否以这里为准，不看 Codex 怎么说。
-- **证伪检查**：声明 `test_paths` 后，服务端把实现代码撤掉、只留测试再跑一次。如果还能通过，说明这个测试根本没在检查新功能。
-- **可疑改动**：声明 `scope` 后，改了已有测试、改了范围外文件、新加了没归类的文件，都会被标出来。
-- 每个任务结束都会在 `outcomes.jsonl` 记一行：返工了几轮、哪项检查抓到了问题、花了多少 token。
+- **旧的还好吗？** 服务端在一份干净的副本里自己跑一遍构建和测试。通过与否以这里为准，不看 Codex 怎么说。
+- 改了已有测试、改了约定范围外的文件，都会被标出来。服务端还会撤掉新代码再跑一遍 Codex 写的测试：还能通过，说明这个测试什么都没检查。
+- 每个任务的结果都有记录：返工了几轮、哪项检查抓到了问题、花了多少 token。
 
-## 隐藏验收测试
+## 隐藏验收测试：新的对吗？
 
-Codex 自己写的测试，只能说明代码做到了 Codex 理解的需求。验收包用另一种方式回答"新功能对不对"：测试由 Claude 在实现之前按合同写好，Codex 全程看不到。需要 Docker。
+Codex 自己写的测试，只能说明代码做到了 Codex *以为*的需求。所以在写代码之前，Claude 先按合同写好测试，Codex 全程看不到。需要 Docker。
 
-- **编写与冻结**：Claude 在 repo 外准备一个 `run.sh`，每个测试往 `results.jsonl` 写一行（`new` 或 `keep`，结果为 `pass` / `fail` / `error`），然后调用 `codex_acceptance_freeze`。文件存进 Docker 卷。服务端在 base 上跑两遍：`keep` 必须全部通过，`new` 必须因断言失败，否则退回给 Claude。`new` 测试在 base 上失败、在补丁上通过，同时也证明了功能确实是这次改动带来的。
-- **把关**：给 `codex_implement` 传 `acceptance_package`。Codex 退出后，服务端在全新容器里用补丁跑一遍；任何测试失败、出错或缺失，evidence 都不通过。`codex_merge` 还会在合并后的代码上再跑一次。
-- **保持隐藏**：合同里出现包 ID 或测试名会被拒绝；Codex 执行了接触验收包的命令（`docker volume`、`docker cp`、包 ID 等），会被标记为 `package_exposed`。
-- **不设超时**：运行卡住时 watchdog 只报告，只有 `codex_acceptance_cancel` 能停止运行。包写错了用 `codex_acceptance_revise` 修，已完成的任务会自动重新验收，不用再开一轮 Codex。`codex_acceptance_probe`（可选）列出补丁里哪些部分没有任何测试证明。
+![Claude 按合同写测试；服务端先在旧代码上跑，新测试必须失败；Codex 在看不到测试的情况下实现；服务端在新代码上跑、合并后再跑一次，必须全部通过；测试本身写错了，Claude 修正后已完成的任务重新验收，不用重做](./assets/acceptance.zh-CN.svg)
+
+测试只能证明它检查了的东西，所以测试写得够不够严最重要。在一次小规模内部实验里（8 个任务，缺陷大多是人为构造的），31 个有问题的补丁全部被拦下，16 个正确补丁一个没误拦。真实使用的数据还在收集。
 
 ## 并行任务：隔离与合并
 
 ![每个任务在独立工作区和分支里干活；改同一文件时提醒撞车；codex_merge 逐个合并，只收证据通过的，合并后再验证一次才更新目标分支；冲突则带着目标分支返工](./assets/isolation.zh-CN.svg)
 
-- **独立工作区**：给 `codex_implement` 传 `isolation: "worktree"`，任务就在自己的分支和副本里干活，不碰你的工作目录。不传则照旧在原地执行。
-- **撞车提醒**：两个未合并的任务计划改同一个文件时，`codex_status` / `codex_result` 里的 `scope_overlap` 会列出来。只提醒，不拦截。
-- **安全合并**：`codex_merge` 一次只合并一个任务，只收证据通过的，合并后再整体验证一次，通过了才更新目标分支。
-- **冲突返工**：合并冲突或合并后验证失败时，用 `codex_rework` 加 `sync_target: true`，让 Codex 先把目标分支合进来、解决冲突，再重新合并。
+- **独立副本**：每个任务可以在自己的分支里干活，不碰你的工作目录。
+- **撞车提醒**：两个任务打算改同一个文件时会提醒你。
+- **安全合并**：一次只合并一个任务，只收证据通过的，合并后的代码再检查一遍才更新你的分支。
+- **冲突**退回给 Codex，它把最新代码合进来、解决冲突，再试一次。
 
 ## 提供的工具
 
@@ -112,7 +112,7 @@ Codex 自己写的测试，只能说明代码做到了 Codex 理解的需求。�
 
 ## 安装
 
-需要 [Codex CLI](https://github.com/openai/codex) 和 Node.js 18+。
+需要 [Codex CLI](https://github.com/openai/codex) 和 Node.js 18+。隐藏验收测试还需要 Docker。
 
 ```sh
 claude mcp add --scope user codex -- npx -y claude2codex
@@ -221,7 +221,7 @@ OpenAI 官方的 [Codex plugin for Claude Code](https://github.com/openai/codex-
 | | claude2codex | codex-plugin-cc |
 | --- | --- | --- |
 | **委派方式** | 结构化 Goal/Delta Contract | 自由文本 prompt 原样转发 |
-| **验收** | 服务端重跑验证 + 证伪检查，Claude 按条件审查，失败则定向返工 | 结果原样返回 |
+| **验收** | 服务端重跑验证和隐藏验收测试，Claude 按条件审查，失败则定向返工 | 结果原样返回 |
 | **并行** | 并行任务、独立工作区、验证后合并 | 单任务 |
 | **代码审查** | 不包含 | Codex 审查 Claude 的代码 |
 

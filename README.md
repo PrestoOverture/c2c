@@ -1,12 +1,12 @@
 # claude2codex
 
-An MCP server that lets Claude Code delegate implementation work to OpenAI Codex through structured contracts. Codex saying "done" is not enough: the server re-runs verification itself and reports evidence.
+An MCP server that lets Claude Code delegate implementation work to OpenAI Codex through structured contracts. Codex saying "done" is not enough: the server re-runs verification itself, gates on hidden tests Codex never sees, and reports evidence.
 
 *[中文版](./README.zh-CN.md)*
 
 ## Demo
 
-One real contract round-trip, recorded live: Claude drafts the Goal Contract, `codex_estimate` prices it, Codex implements under its goal loop while `codex_status` streams progress, and Claude independently re-verifies the handoff.
+One real contract round-trip, recorded live: Claude drafts the Goal Contract and estimates its cost, Codex implements while progress streams in, and Claude independently re-verifies the handoff.
 
 ![c2c demo — a full Claude→Codex contract round-trip](./demo/demo.gif)
 
@@ -66,30 +66,30 @@ Codex resumes the same thread (keeping all context from the first attempt) and f
 
 ## Server Evidence: Don't Trust the Handoff
 
+Verification asks two questions: is the old still fine, and is the new right?
+
 ![After Codex hands off, the server re-runs the verify commands in a clean copy, re-runs them with the implementation reverted to check the tests mean something, and flags test edits and out-of-scope files; Claude reviews on that evidence](./assets/evidence.svg)
 
-- **Re-run verification**: pass `verify_commands`, and after Codex exits the server runs them itself in a clean temporary copy. That result decides pass or fail, whatever the handoff claims.
-- **Falsification check**: declare `test_paths`, and the server reverts the implementation, keeps only the tests, and runs again. A check that still passes isn't testing the new behaviour.
-- **Suspicious changes**: declare `scope`, and edits to existing tests, changes outside scope, and unclassified new files are flagged.
-- Every finished job appends a line to `outcomes.jsonl`: rework rounds, which check caught what, tokens used.
+- **Is the old still fine?** The server runs your build and test commands itself, in a clean copy. That result decides pass or fail, whatever Codex claims.
+- It also flags edits to existing tests and changes outside the agreed files, and reruns Codex's tests with the new code removed: a test that still passes checks nothing.
+- Every job's outcome is logged: rework rounds, what caught what, tokens used.
 
-## Hidden Acceptance Tests
+## Hidden Acceptance Tests: Is the New Right?
 
-Codex's own tests can only show the code does what Codex thought was asked. An acceptance package answers "is the new behaviour right?" with tests Claude writes from the contract before implementation, which Codex never sees. Needs Docker.
+Codex's own tests only show the code does what Codex *thought* was asked. So before any code is written, Claude writes tests from the contract that Codex never sees. Needs Docker.
 
-- **Write and freeze**: Claude stages a `run.sh` (it writes one `results.jsonl` line per test: `new` or `keep`, `pass` / `fail` / `error`) outside the repo and calls `codex_acceptance_freeze`. The files go into a Docker volume. The server runs the package twice on the base: every `keep` test must pass and every `new` test must fail by assertion, otherwise the package goes back to Claude. A `new` test that fails on the base and passes on the patch is also the proof that this change is what produced the behaviour.
-- **Gate**: pass `acceptance_package` to `codex_implement`. After Codex exits, the server runs the package on the patch in a fresh container; any failing, erroring or missing test fails the evidence, and `codex_merge` runs it again on the merged tree.
-- **Kept hidden**: the package id and test names are refused in contracts, and Codex commands that reach for the package (`docker volume`, `docker cp`, the package id) are flagged as `package_exposed`.
-- **No timeout**: a watchdog reports a stalled run; only `codex_acceptance_cancel` stops one. A wrong package is fixed with `codex_acceptance_revise`, which re-checks finished jobs without another Codex turn. `codex_acceptance_probe` (opt-in) lists the parts of a passing patch no test proves.
+![Claude writes the tests from the contract; the server runs them on the old code, where the new tests must fail; Codex implements without seeing them; the server runs them on the new code and again after merging, where all must pass; if a test itself is wrong, Claude fixes it and finished work is re-checked without redoing it](./assets/acceptance.svg)
+
+A test only proves what it checks, so how carefully the tests are written matters most. In a small internal experiment (8 tasks, mostly seeded defects), they caught 31 of 31 broken patches and blocked none of 16 correct ones. Real-use data is still being collected.
 
 ## Parallel Jobs: Isolation and Merge
 
 ![Each job works in its own worktree and branch; overlapping files raise a warning; codex_merge merges one at a time, only with passing evidence, and verifies the merged tree before moving the target branch; conflicts go back for rework on the target](./assets/isolation.svg)
 
-- **Own worktree**: pass `isolation: "worktree"` to `codex_implement` and the job works on its own branch and copy, leaving your working tree alone. Without it, jobs run in place as before.
-- **Overlap warning**: when two unmerged jobs plan to change the same file, `scope_overlap` in `codex_status` / `codex_result` lists it. Advisory only.
-- **Safe merge**: `codex_merge` merges one job at a time, only with passing evidence, and verifies the merged result before moving the target branch.
-- **Conflict rework**: on a conflict or a failed post-merge check, call `codex_rework` with `sync_target: true`; Codex merges the target in, resolves, and you merge again.
+- **Own copy**: each job can work on its own branch, leaving your working tree alone.
+- **Overlap warning**: you are told when two jobs plan to change the same file.
+- **Safe merge**: jobs merge one at a time, only with passing evidence, and the merged code is checked again before your branch moves.
+- **Conflicts** go back to Codex, which merges in the latest code, resolves them, and tries again.
 
 ## Tools
 
@@ -112,7 +112,7 @@ Jobs persist to disk (`C2C_STATE_DIR`), so status, results and rework survive a 
 
 ## Installation
 
-Requires [Codex CLI](https://github.com/openai/codex) and Node.js 18+.
+Requires [Codex CLI](https://github.com/openai/codex) and Node.js 18+. Hidden acceptance tests also need Docker.
 
 ```sh
 claude mcp add --scope user codex -- npx -y claude2codex
@@ -221,7 +221,7 @@ OpenAI's official [Codex plugin for Claude Code](https://github.com/openai/codex
 | | claude2codex | codex-plugin-cc |
 | --- | --- | --- |
 | **Delegation** | Structured Goal/Delta Contracts | Free-form prompts forwarded as-is |
-| **Acceptance** | Server re-runs verification + falsification; Claude reviews against conditions; failures get scoped rework | Results returned verbatim |
+| **Acceptance** | Server re-runs verification and hidden acceptance tests; Claude reviews against conditions; failures get scoped rework | Results returned verbatim |
 | **Parallelism** | Parallel jobs, isolated worktrees, verified merge | One task at a time |
 | **Code review** | Not included | Codex reviews Claude's code |
 
